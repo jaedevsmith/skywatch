@@ -41,19 +41,33 @@ def label_of(p):
     return p["callsign"] or p["reg"] or p["hex"].upper()
 
 
+_ALT_RGBA = {}                # altitude -> (plain color, text color) as RGBA tuples; the HSV math runs once
+
+
+def _alt_rgba(p):
+    key = None if (p["ground"] or p["alt"] is None) else p["alt"]
+    v = _ALT_RGBA.get(key)
+    if v is None:
+        if key is None:
+            c = pygame.Color(150, 150, 150)
+        else:
+            c = pygame.Color(0, 0, 0)
+            h = 20 + 260 * min(max(p["alt"], 0), 40000) / 40000.0
+            c.hsva = (h, 80, 100, 100)
+        t = pygame.Color(c.r + (255 - c.r) * 45 // 100, c.g + (255 - c.g) * 45 // 100, c.b + (255 - c.b) * 45 // 100)
+        if len(_ALT_RGBA) >= 50000:
+            _ALT_RGBA.clear()
+        v = _ALT_RGBA[key] = (tuple(c), tuple(t))
+    return v
+
+
 def alt_color(p):
-    if p["ground"] or p["alt"] is None:
-        return pygame.Color(150, 150, 150)
-    c = pygame.Color(0, 0, 0)
-    h = 20 + 260 * min(max(p["alt"], 0), 40000) / 40000.0
-    c.hsva = (h, 80, 100, 100)
-    return c
+    return pygame.Color(*_alt_rgba(p)[0])
 
 
 def alt_text_color(p):
     """Altitude color lightened so blue/purple stays readable on the dark background."""
-    c = alt_color(p)
-    return pygame.Color(c.r + (255 - c.r) * 45 // 100, c.g + (255 - c.g) * 45 // 100, c.b + (255 - c.b) * 45 // 100)
+    return pygame.Color(*_alt_rgba(p)[1])
 
 
 def fmt_clock(t):

@@ -13,6 +13,11 @@ from .state import CENTER
 
 
 # ------------------------------------------------------------------ map tiles
+PROJ_CACHE_MAX = 15000        # remembered point projections per map layer (~4 MB at most)
+PROJ_LAYERS = 3               # only the layers used most recently keep them
+_PROJ_RECENT = {}             # those layers, oldest first (a dict used as an ordered set)
+
+
 class MapLayer:
     def __init__(self, session, rect, center, radius_px, enabled=True, lat=None, lon=None, range_mi=None,
                  style="dark"):
@@ -26,13 +31,27 @@ class MapLayer:
         self.s = m_per_px(self.lat, self.z) / self.mpp      # world px -> screen px
         self.wc = world_px(self.lat, self.lon, self.z)
         self.surface = None
+        self._proj = {}             # (lat, lon) -> screen (x, y), see project()
         if enabled:
             threading.Thread(target=self._build, daemon=True).start()
 
     def project(self, lat, lon):
-        x, y = world_px(lat, lon, self.z)
-        return (self.center[0] + (x - self.wc[0]) * self.s,
-                self.center[1] + (y - self.wc[1]) * self.s)
+        # Trails re-project the same points every frame; a layer's geometry never changes, so remember them.
+        xy = self._proj.get((lat, lon))
+        if xy is None:
+            x, y = world_px(lat, lon, self.z)
+            xy = (self.center[0] + (x - self.wc[0]) * self.s,
+                  self.center[1] + (y - self.wc[1]) * self.s)
+            if not self._proj or len(self._proj) >= PROJ_CACHE_MAX:
+                self._proj.clear()
+                _PROJ_RECENT.pop(self, None)
+                _PROJ_RECENT[self] = True
+                while len(_PROJ_RECENT) > PROJ_LAYERS:        # an older layer gives its memory back
+                    old = next(iter(_PROJ_RECENT))
+                    del _PROJ_RECENT[old]
+                    old._proj.clear()
+            self._proj[(lat, lon)] = xy
+        return xy
 
     def unproject(self, sx, sy):
         """Screen pixel -> (lat, lon)."""

@@ -122,6 +122,9 @@ def normalize(a):
     }
 
 
+GEO_CACHE_MAX = 10000         # remembered distance/bearing pairs for snapshot() (~2 MB at most)
+
+
 class Store:
     def __init__(self):
         self.lock = threading.Lock()
@@ -132,6 +135,7 @@ class Store:
         self.source = "-"
         self.last_ok = 0.0
         self.error = None
+        self._geo = {}                # (center lat, lon, plane lat, lon) -> [distance, bearing]
 
     def update(self, aclist, source):
         now = time.time()
@@ -192,11 +196,20 @@ class Store:
             trails = {h: list(self.trails.get(h, ())) for h in self.planes}
             meta = (self.source, self.last_ok, self.error)
         planes = []
+        geo = self._geo
+        if len(geo) >= GEO_CACHE_MAX:
+            geo.clear()
         for p in raw:          # center or range may have changed since the last fetch
-            d = haversine_mi(clat, clon, p["lat"], p["lon"])
+            key = (clat, clon, p["lat"], p["lon"])
+            g = geo.get(key)
+            if g is None:      # positions only change every few seconds: compute each once
+                g = geo[key] = [haversine_mi(clat, clon, p["lat"], p["lon"]), None]
+            d = g[0]
             if d <= rng:
+                if g[1] is None:
+                    g[1] = bearing_deg(clat, clon, p["lat"], p["lon"])
                 q = dict(p)
-                q["dist"], q["brg"] = d, bearing_deg(clat, clon, p["lat"], p["lon"])
+                q["dist"], q["brg"] = d, g[1]
                 planes.append(q)
         planes.sort(key=lambda p: p["dist"])
         return (planes, trails) + meta
@@ -262,6 +275,10 @@ class Feed(threading.Thread):
 
 
 # ------------------------------------------------------------------ lookups (adsbdb)
+LOOKUP_CACHE_MAX = 3000       # routes and aircraft details kept in memory (oldest dropped; looked up again if seen)
+PHOTO_CACHE_MAX = 150         # plane photos kept in memory (~100 KB each); a dropped photo is fetched again
+
+
 class Lookups(threading.Thread):
     """Background route / aircraft / photo lookups, closest planes first."""
 
@@ -334,7 +351,25 @@ class Lookups(threading.Thread):
                 self.failed[(kind, key)] = time.time()
             finally:
                 self.pending.discard((kind, key))
+            self._trim()
             time.sleep(0.5)
+
+    def _trim(self):
+        """Keep the caches from growing for as long as the Pi runs (it only has 1 GB)."""
+        while len(self.photos) > PHOTO_CACHE_MAX:
+            k = next(iter(self.photos))
+            self.photos.pop(k, None)
+            self.aircraft.pop(k, None)        # so the photo is fetched again if that plane comes back
+        for cache in (self.routes, self.aircraft):
+            while len(cache) > LOOKUP_CACHE_MAX:
+                k = next(iter(cache))
+                cache.pop(k, None)
+                if cache is self.aircraft:
+                    self.photos.pop(k, None)
+        if len(self.failed) > 500:
+            now = time.time()
+            for k in [k for k, t in self.failed.items() if now - t >= 300]:
+                self.failed.pop(k, None)      # past the 5-minute retry wait: no longer needed
 
 
 # ------------------------------------------------------------------ demo feed

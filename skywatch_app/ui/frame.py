@@ -42,6 +42,14 @@ class Frame:
 
     # ---------------------------------------------------------- frame
     def draw(self, planes, trails, source, last_ok, error):
+        # One frame asks "is this plane followed?" several times per plane; the list can't change mid-frame.
+        self._followed_memo = {}
+        try:
+            self._draw(planes, trails, source, last_ok, error)
+        finally:
+            self._followed_memo = None
+
+    def _draw(self, planes, trails, source, last_ok, error):
         self.hits = []
         scr = self.screen
         scr.fill(BG)

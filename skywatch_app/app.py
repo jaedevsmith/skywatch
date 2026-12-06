@@ -151,6 +151,8 @@ class App(Common, Frame, MapControls, RadarTab, ListTab, DetailTab, FollowTab, L
         self.view = args.view
         self.selected = None
         self.hits = []
+        self._followed_memo = None   # per-frame answers for followed(); see Frame.draw
+        self._shape_cache = {}       # (heading, scale) -> rotated plane-icon offsets for the radar
         self.last_touch = time.time()
         self.last_cycle = time.time()
         self.last_tap = 0.0

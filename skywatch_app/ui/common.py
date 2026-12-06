@@ -32,6 +32,13 @@ class Common:
                 or (self.track and p["hex"] == self.track["hex"]))
 
     def apply_filters(self, planes):
+        self._followed_memo = {}
+        try:
+            return self._apply_filters(planes)
+        finally:
+            self._followed_memo = None
+
+    def _apply_filters(self, planes):
         out = []
         wide = wide_view()
         for p in planes:

@@ -41,7 +41,14 @@ class FollowTab:
 
     # ---------------------------------------------------------- follow / tracking
     def followed(self, p):
-        return is_followed_raw(p.get("reg"), p.get("hex"))
+        memo = self._followed_memo
+        if memo is None:
+            return is_followed_raw(p.get("reg"), p.get("hex"))
+        key = (p.get("reg"), p.get("hex"))
+        f = memo.get(key)
+        if f is None:
+            f = memo[key] = is_followed_raw(*key)
+        return f
 
     def toggle_follow(self, p):
         reg = (p.get("reg") or (self.lookups.aircraft.get(p["hex"]) or {}).get("reg") or "").upper()

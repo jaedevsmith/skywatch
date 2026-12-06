@@ -22,8 +22,9 @@ class RadarTab:
         rr = self.radar_rect
         cx, cy = self.center
         scr.set_clip(rr)
-        self.blit_map("radar", self.map, rr)
-        self.draw_wx(self.map, rr)
+        m = self.map                       # a property: look it up once per frame
+        self.blit_map("radar", m, rr)
+        self.draw_wx(m, rr)
         step = next((st for st in (1, 2, 5, 10, 15, 20, 25, 50, 100) if config.RANGE_MI / st <= 5), 100)
         rings = list(range(step, int(config.RANGE_MI) + 1, step))
         if not rings or rings[-1] < config.RANGE_MI:
@@ -38,7 +39,7 @@ class RadarTab:
             self.text("N", "sb", GRID, (cx, cy - self.radius - 2), "midbottom")
         if UI["sweep"]:
             self.draw_sweep(cx, cy)
-        self.draw_radar_ships(self.map, rr)
+        self.draw_radar_ships(m, rr)
 
         sel = self.selected
         live = planes
@@ -52,7 +53,7 @@ class RadarTab:
             col = alt_color(p)
             imp = self.important(p)
             if wide and not imp:             # regional view: small arrow, no trail or labels
-                x, y = self.map.project(p["lat"], p["lon"])
+                x, y = m.project(p["lat"], p["lon"])
                 th = math.radians(p["track"] or 0)
                 c, s = math.cos(th), math.sin(th)
                 pygame.draw.polygon(scr, col, [(x + 6 * s, y - 6 * c), (x - 4 * c - 4 * s, y - 4 * s + 4 * c),
@@ -62,14 +63,20 @@ class RadarTab:
                 continue
             tr = trails_shown.get(p["hex"], [])
             if len(tr) > 1:
-                pts = [self.map.project(la, lo) for la, lo in tr]
+                pts = [m.project(la, lo) for la, lo in tr]
                 dark = (col.r // 2, col.g // 2, col.b // 2)
                 pygame.draw.lines(scr, dark, False, pts, 2)
-            x, y = self.map.project(p["lat"], p["lon"])
-            th = math.radians(p["track"] or 0)
-            c, s = math.cos(th), math.sin(th)
+            x, y = m.project(p["lat"], p["lon"])
             k = 1.5 if p["alt"] and p["alt"] > 12000 else 1.25
-            poly = [(x + (px * c - py * s) * k, y + (px * s + py * c) * k) for px, py in PLANE_SHAPE]
+            offs = self._shape_cache.get((p["track"] or 0, k))    # rotated icon outline for this heading
+            if offs is None:
+                th = math.radians(p["track"] or 0)
+                c, s = math.cos(th), math.sin(th)
+                offs = [((px * c - py * s) * k, (px * s + py * c) * k) for px, py in PLANE_SHAPE]
+                if len(self._shape_cache) >= 5000:
+                    self._shape_cache.clear()
+                self._shape_cache[(p["track"] or 0, k)] = offs
+            poly = [(x + ox, y + oy) for ox, oy in offs]
             fill = EMERG if p["emerg"] else (MIL if p["mil"] else col)
             pygame.draw.polygon(scr, fill, poly)
             pygame.draw.polygon(scr, (0, 0, 0), poly, 1)
@@ -84,14 +91,14 @@ class RadarTab:
         if self.move_mode:
             self.hit(rr, None)      # placeholder; real handler needs the tap position
         if HAVE_SGP4:
-            self.draw_iss_on_map(self.map, rr)
+            self.draw_iss_on_map(m, rr)
 
         pygame.draw.circle(scr, HOME, (cx, cy), 5)
         pygame.draw.circle(scr, HOME, (cx, cy), 10, 1)
         if not planes:
             msg = "Clear skies" if last_ok else ("No data - " + error if error else "Connecting" + ELL)
             self.text(msg, "m", DIM, (cx, cy + 40), "center")
-        if self.map.surface:
+        if m.surface:
             self.text(self.credit(), "xs", (110, 120, 135), (rr.right - 6, rr.bottom - 4), "bottomright")
         self.apply_drag(rr)
         self.draw_basemap_button(rr)
