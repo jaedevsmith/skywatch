@@ -142,6 +142,13 @@ TILE_LAYERS = [   # Esri dark gray canvas: base map + labels on top (no API key 
     ("base", "jpg", "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"),
     ("labels", "png", "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}"),
 ]
+SAT_TILE_LAYERS = [   # Esri World Imagery + roads and place names (no API key needed)
+    ("imagery", "jpg", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"),
+    ("roads", "png", "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}"),
+    ("places", "png", "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"),
+]
+BASEMAPS = {"dark": (TILE_LAYERS, 40), "sat": (SAT_TILE_LAYERS, 70)}   # layers, darkening (0-255)
+SAT_MAP_CREDIT = "Imagery: Esri, Maxar, Earthstar Geographics"
 MAP_CREDIT = "Map: Esri, HERE, Garmin, OpenStreetMap contributors"
 # Weather overlays (toggled with the Radar / Sat checkboxes in the top bar)
 WX_RADAR_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
@@ -262,7 +269,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "rings": True, "radar_ships": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
+UI = {"sweep": True, "rings": True, "radar_ships": True, "basemap": "dark", "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
         "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
@@ -604,8 +611,10 @@ class Lookups(threading.Thread):
 
 # ------------------------------------------------------------------ map tiles
 class MapLayer:
-    def __init__(self, session, rect, center, radius_px, enabled=True, lat=None, lon=None, range_mi=None):
+    def __init__(self, session, rect, center, radius_px, enabled=True, lat=None, lon=None, range_mi=None,
+                 style="dark"):
         self.session, self.rect, self.center = session, rect, center
+        self.layers, self.shade = BASEMAPS.get(style, BASEMAPS["dark"])
         self.lat = CENTER["lat"] if lat is None else lat
         self.lon = CENTER["lon"] if lon is None else lon
         self.mpp = (range_mi or RANGE_MI) * M_PER_MI / radius_px          # meters per screen pixel
@@ -634,7 +643,7 @@ class MapLayer:
     def _tile(self, x, y):
         """Base tile with the label layer composited on top; cached to disk."""
         out = None
-        for name, ext, url in TILE_LAYERS:
+        for name, ext, url in self.layers:
             path = os.path.join(CACHE_DIR, "tiles", name, str(self.z), str(x), f"{y}.{ext}")
             if not os.path.exists(path):
                 r = self.session.get(url.format(z=self.z, x=x, y=y), timeout=15)
@@ -672,7 +681,7 @@ class MapLayer:
             crop = crop.clip(big.get_rect())
             surf = pygame.transform.smoothscale(big.subsurface(crop), (w, h))
             shade = pygame.Surface((w, h), pygame.SRCALPHA)
-            shade.fill((0, 0, 0, 40))
+            shade.fill((0, 0, 0, self.shade))
             surf.blit(shade, (0, 0))
             self.surface = surf
         except Exception as e:  # noqa: BLE001
@@ -2002,29 +2011,31 @@ class App:
         self.drag_off = None         # (dx, dy) while dragging a map
         self.map_fallback = {}       # "radar"/"ships" -> (old surface, offset) until the new map loads
         self.photo_cache = {}
+        self.banner_on = False
         self._text_cache = {}
 
     @property
     def map(self):
         """Map layer for the current center + range (cached, so flipping back is instant)."""
-        key = (round(CENTER["lat"], 4), round(CENTER["lon"], 4), RANGE_MI)
+        key = (round(CENTER["lat"], 4), round(CENTER["lon"], 4), RANGE_MI, UI["basemap"])
         m = self.maps.get(key)
         if m is None:
             if len(self.maps) >= 6:
                 self.maps.pop(next(iter(self.maps)))
-            m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES)
+            m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES,
+                                          style=UI["basemap"])
         return m
 
     @property
     def ship_map(self):
-        key = ("ships", self.ship_center, self.ship_range)
+        key = ("ships", self.ship_center, self.ship_range, UI["basemap"])
         m = self.maps.get(key)
         if m is None:
             if len(self.maps) >= 6:
                 self.maps.pop(next(iter(self.maps)))
             m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES,
                                           lat=self.ship_center[0], lon=self.ship_center[1],
-                                          range_mi=self.ship_range)
+                                          range_mi=self.ship_range, style=UI["basemap"])
         return m
 
     def go_to_sleep(self, scheduled=False):
@@ -2159,8 +2170,58 @@ class App:
             self.text("Loading " + " + ".join(waiting) + ELL, "s", ACCENT, (rr.centerx, rr.bottom - 40), "center")
 
     def credit(self):
-        parts = [MAP_CREDIT] + [WX_CREDIT[k] for k in ("radar", "sat") if WX[k]]
-        return "   ".join(parts) if len(parts) == 1 else "Map: Esri   " + "   ".join(parts[1:])
+        sat = UI["basemap"] == "sat"
+        parts = [SAT_MAP_CREDIT if sat else MAP_CREDIT] + [WX_CREDIT[k] for k in ("radar", "sat") if WX[k]]
+        return "   ".join(parts) if len(parts) == 1 else ("Imagery: Esri   " if sat else "Map: Esri   ") + "   ".join(parts[1:])
+
+    def toggle_basemap(self):
+        # keep the current picture up until the other style's tiles arrive
+        for which, m in (("radar", self.map), ("ships", self.ship_map)):
+            if m.surface:
+                self.map_fallback[which] = (m.surface, (0, 0))
+        UI["basemap"] = "dark" if UI["basemap"] == "sat" else "sat"
+        save_settings()
+
+    def draw_basemap_button(self, rr):
+        """Google-Maps-style layer chip floating on the map: a little preview of the other style."""
+        to_sat = UI["basemap"] != "sat"
+        y = rr.y + 10 + (self.BANNER_H if self.banner_on else 0)
+        r = pygame.Rect(rr.right - 86, y, 76, 76)
+        thumb = self.basemap_thumb(to_sat, r.size)
+        scr = self.screen
+        if thumb:
+            scr.blit(thumb, r.topleft)
+        else:
+            pygame.draw.rect(scr, (40, 70, 45) if to_sat else (38, 40, 44), r, border_radius=10)
+        lab = pygame.Rect(r.x, r.bottom - 24, r.w, 24)
+        shade = pygame.Surface(lab.size, pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 150))
+        scr.blit(shade, lab.topleft)
+        self.text("Satellite" if to_sat else "Map", "xs", (255, 255, 255), lab.center, "center")
+        pygame.draw.rect(scr, (255, 255, 255), r, 2, border_radius=6)
+        self.hit(r.inflate(8, 8), self.toggle_basemap)
+
+    def basemap_thumb(self, to_sat, size):
+        """Crop of the other style's map around the center (once loaded) for the chip's picture."""
+        key = ("thumb", to_sat)
+        th = self.photo_cache.get(key)
+        if th:
+            return th
+        for k, m in self.maps.items():
+            if len(k) >= 4 and k[-1] == ("sat" if to_sat else "dark") and m.surface:
+                cx, cy = self.center[0] - self.radar_rect.x, self.center[1] - self.radar_rect.y
+                src = pygame.Rect(0, 0, size[0] * 2, size[1] * 2)
+                src.center = (cx, cy)
+                th = pygame.transform.smoothscale(m.surface.subsurface(src.clip(m.surface.get_rect())), size)
+                self.photo_cache[key] = th
+                return th
+        if not getattr(self, "_thumb_req", {}).get(to_sat):   # build the other style once, quietly, for the chip
+            self._thumb_req = getattr(self, "_thumb_req", {})
+            self._thumb_req[to_sat] = True
+            st = "sat" if to_sat else "dark"
+            self.maps[(round(CENTER["lat"], 4), round(CENTER["lon"], 4), RANGE_MI, st)] = MapLayer(
+                self.session, self.radar_rect, self.center, self.radius, MAP_TILES, style=st)
+        return None
 
     def step_range(self, d):
         if self.view == "ships":
@@ -2335,6 +2396,7 @@ class App:
             banner = ("iss",)
         elif alerts and banner_view:
             banner = ("planes", alerts)
+        self.banner_on = bool(banner) and self.view in ("radar", "list", "detail", "sky")
         quiet = (self.view == "radar" and UI["quiet_auto"] and not self.track and not self.move_mode and not planes
                  and now - self.last_plane_seen > 60 and now > self.quiet_suppress and last_ok)
         if banner and self.view in ("list", "detail", "sky"):
@@ -2557,6 +2619,7 @@ class App:
         if self.map.surface:
             self.text(self.credit(), "xs", (110, 120, 135), (rr.right - 6, rr.bottom - 4), "bottomright")
         self.apply_drag(rr)
+        self.draw_basemap_button(rr)
         scr.set_clip(None)
 
         # side panel: nearest aircraft
@@ -3513,6 +3576,7 @@ class App:
             msg = self.shipfeed.error or ("Loading ships" + ELL if not self.shipfeed.last_ok else "No ships reported")
             self.text(msg, "m", DIM, rr.center, "center")
         self.apply_drag(rr)
+        self.draw_basemap_button(rr)
         scr.set_clip(None)
 
         sr = self.side_rect

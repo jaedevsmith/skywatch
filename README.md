@@ -15,7 +15,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 
 ## Features
 
-- **RADAR**: a dark map with range rings and a sweep (both can be turned off in Settings > DISPLAY). Drag the map with a finger to pan it. The last few ships heard (ghosts included, greyed) show under the planes; tap one to open it on the Ships tab. Planes are colored by altitude, point along their heading and leave trails. The nearest planes are listed on the right.
+- **RADAR**: a dark map with range rings and a sweep (both can be turned off in Settings > DISPLAY). Drag the map with a finger to pan it. A Google-Maps-style chip in the top-right corner of the map flips between the dark street map and satellite imagery (Ships map too). The last few ships heard (ghosts included, greyed) show under the planes; tap one to open it on the Ships tab. Planes are colored by altitude, point along their heading and leave trails. The nearest planes are listed on the right.
 - **LIST**: every plane in range, nearest first, with type, route, altitude, speed, distance and direction.
 - **DETAIL**: callsign, airline, route (e.g. ATL → MOB), a **progress bar with miles to go and ETA**, any FAA delay or ground stop at either airport, altitude, speed, heading, climb rate, squawk, aircraft type, registration, owner and a photo when one exists. Tap the card to step to the next plane.
 - **SHIPS**: AIS ship positions in Mobile Bay, with type, status, inbound or outbound in the ship channel, destination and size. Only ships heard in the last hour appear on the map. Drag the map to pan, or tap an empty spot to center there.
