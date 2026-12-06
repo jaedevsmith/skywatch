@@ -245,7 +245,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True}          # display options from the System screen
+UI = {"sweep": True, "sleep_min": 0}   # display options from the System screen
 FOLLOW = {"list": [], "auto": True}   # followed aircraft: [{"reg": "N942DZ", "hex": "ad14f9"}]
 TRACK_SAVED = {}              # the user's real center while tracking moves the map around
 STAR = "\u2605" if HAVE_DEJAVU else "*"
@@ -262,6 +262,13 @@ def is_followed_raw(reg, hx):
     return any((reg and (e.get("reg") or "").upper() == reg) or (hx and (e.get("hex") or "").lower() == hx)
                for e in FOLLOW["list"])
 FEED_WAKE = threading.Event()     # set to make the feed refetch right away
+SLEEPING = threading.Event()      # set while the display sleeps: every network thread pauses
+SLEEP_STEPS = [0, 5, 15, 30, 60]  # auto-sleep choices in minutes (0 = never)
+
+
+def wait_awake():
+    while SLEEPING.is_set():
+        time.sleep(1)
 
 
 def load_settings():
@@ -276,6 +283,7 @@ def load_settings():
     for k in WX:
         WX[k] = bool(d.get("wx_" + k, False))
     UI["sweep"] = bool(d.get("sweep", True))
+    UI["sleep_min"] = d.get("sleep_min", 0) if d.get("sleep_min", 0) in SLEEP_STEPS else 0
     FOLLOW["list"] = [e for e in d.get("follow", []) if isinstance(e, dict) and (e.get("reg") or e.get("hex"))]
     FOLLOW["auto"] = bool(d.get("follow_auto", True))
     if d.get("name") and d["name"] != HOME_NAME \
@@ -288,7 +296,8 @@ def save_settings():
         os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
         with open(SETTINGS_FILE, "w") as f:
             json.dump({"range": RANGE_MI, **(TRACK_SAVED or CENTER), **{"wx_" + k: v for k, v in WX.items()},
-                       "sweep": UI["sweep"], "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"]}, f)
+                       "sweep": UI["sweep"], "sleep_min": UI["sleep_min"],
+                       "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"]}, f)
     except OSError as e:
         print("couldn't save settings:", e)
 
@@ -442,6 +451,7 @@ class Feed(threading.Thread):
 
     def run(self):
         while True:
+            wait_awake()
             t0 = time.time()
             FEED_WAKE.clear()
             nm = math.ceil(RANGE_MI * NM_PER_MI) + 2
@@ -495,6 +505,7 @@ class Lookups(threading.Thread):
     def run(self):
         while True:
             _, _, kind, key = self.q.get()
+            wait_awake()
             try:
                 if kind == "route":
                     r = self.session.get(ROUTE_URL.format(key), timeout=10)
@@ -690,11 +701,13 @@ class FollowWatcher(threading.Thread):
 
     def run(self):
         while True:
+            wait_awake()
             entries = list(FOLLOW["list"])
             if not entries:
                 time.sleep(3)
                 continue
             for e in entries:
+                wait_awake()
                 try:
                     self.check(e)
                 except Exception:  # noqa: BLE001
@@ -744,6 +757,7 @@ class Weather(threading.Thread):
     def run(self):
         while True:
             key = self.q.get()
+            wait_awake()
             try:
                 surf = self._build(*key)
                 if surf is not None:
@@ -908,6 +922,7 @@ class ShipFeed(threading.Thread):
 
     def run(self):
         while True:
+            wait_awake()
             try:
                 ships = self._aiscatcher() if SHIP_SOURCE == "aiscatcher" else self._openwaters()
                 self.ships = {s_["mmsi"]: s_ for s_ in ships if s_.get("mmsi")}
@@ -1035,6 +1050,16 @@ class FrameBuffer:
                 f.write("0")
         except OSError:
             pass
+
+    def blank(self, off):
+        """Turn the HDMI output off/on via the fbdev blank control (service makes it writable)."""
+        try:
+            with open("/sys/class/graphics/" + os.path.basename(FB_PATH) + "/blank", "w") as f:
+                f.write("1" if off else "0")
+            return True
+        except OSError as e:
+            print("display blank not available (screen will just go black):", e)
+            return False
 
     def show(self, surf):
         if surf.get_size() != self.size:
@@ -1166,6 +1191,7 @@ class App:
         self.weather.start()
         self.follow = FollowWatcher(session)
         self.follow.start()
+        self.asleep = False
         self.track = None
         self.track_dismissed = {}
         self.toast = None
@@ -1226,6 +1252,48 @@ class App:
                                           lat=self.ship_center[0], lon=self.ship_center[1],
                                           range_mi=self.ship_range)
         return m
+
+    def go_to_sleep(self):
+        if self.asleep:
+            return
+        self.asleep = True
+        self.slept_at = time.time()
+        SLEEPING.set()
+        self.screen.fill((0, 0, 0))
+        self.present()
+        if self.fb:
+            self.fb.blank(True)
+
+    def wake(self):
+        if not self.asleep:
+            return
+        if self.fb:
+            self.fb.blank(False)
+        with self.store.lock:                  # don't show hour-old planes while the first fetch runs
+            self.store.planes = {}
+            self.store.trails = {}
+            self.store.last_ok = 0
+        self.shipfeed.ships = {}
+        if self.track:
+            self.track["last"] = time.time()
+        SLEEPING.clear()
+        FEED_WAKE.set()
+        self.asleep = False
+        self.last_touch = self.last_tap = time.time()
+        self.show_toast("Waking up - refreshing data" + ELL, 3)
+
+    def cycle_sleep(self):
+        i = SLEEP_STEPS.index(UI["sleep_min"]) if UI["sleep_min"] in SLEEP_STEPS else 0
+        UI["sleep_min"] = SLEEP_STEPS[(i + 1) % len(SLEEP_STEPS)]
+        save_settings()
+
+    def present(self):
+        if self.fb:
+            self.fb.show(self.screen)
+        else:
+            if self.screen is not self.display:
+                pygame.transform.smoothscale(self.screen, self.display.get_size(), self.display)
+            pygame.display.flip()
 
     def toggle_sweep(self):
         UI["sweep"] = not UI["sweep"]
@@ -2163,10 +2231,12 @@ class App:
         self.text("DEVICE", "sb", DIM, (rx, area.y + 12))
         info = device_info()
         yy = area.y + 44
-        for k, v in info:
-            self.text(k, "xs", DIM, (rx, yy))
-            self.text(v, "sb", TEXT, (rx, yy + 16), maxw=rw)
-            yy += 44
+        for i, (k, v) in enumerate(info):
+            cx_ = rx + (i % 2) * (rw // 2)
+            cy_ = yy + (i // 2) * 44
+            self.text(k, "xs", DIM, (cx_, cy_))
+            self.text(v, "sb", TEXT, (cx_, cy_ + 16), maxw=rw // 2 - 8)
+        yy += ((len(info) + 1) // 2) * 44
 
         # display options
         self.text("DISPLAY", "sb", DIM, (rx, yy + 6))
@@ -2179,6 +2249,17 @@ class App:
                               [(cb.x + 5, cb.y + 13), (cb.x + 11, cb.y + 19), (cb.x + 21, cb.y + 7)], 3)
         lr = self.text("Radar sweep", "mb", TEXT if on else DIM, (cb.right + 10, cb.centery + 1), "midleft")
         self.hit(pygame.Rect(rx - 6, cb.y - 8, lr.right - rx + 16, cb.h + 16), self.toggle_sweep)
+        sl = pygame.Rect(rx, cb.bottom + 14, rw // 2 - 6, 46)
+        mins = UI["sleep_min"]
+        pygame.draw.rect(scr, PANEL2, sl, border_radius=8)
+        pygame.draw.rect(scr, ACCENT if mins else GRID, sl, 1, border_radius=8)
+        self.text("AUTO-SLEEP", "xs", DIM, (sl.x + 10, sl.y + 5))
+        self.text(f"after {mins} min idle" if mins else "Off", "sb", TEXT if mins else DIM, (sl.x + 10, sl.y + 22))
+        self.hit(sl, self.cycle_sleep)
+        sn = pygame.Rect(sl.right + 12, sl.y, rw - sl.w - 12, 46)
+        pygame.draw.rect(scr, (30, 40, 90), sn, border_radius=8)
+        self.text("SLEEP NOW", "mb", (190, 200, 255), sn.center, "center")
+        self.hit(sn, self.go_to_sleep)
         c = sy["confirm"] if sy["confirm"] and time.time() - sy["confirm"][1] < 4 else None
         btns = [("restart", "RESTART APP", PANEL2, ACCENT), ("reboot", "REBOOT", PANEL2, MIL),
                 ("poweroff", "SHUT DOWN", (90, 20, 20), (255, 150, 150))]
@@ -2398,6 +2479,10 @@ class App:
 
     # ---------------------------------------------------------- input + loop
     def tap(self, pos):
+        if self.asleep:
+            if time.time() - self.slept_at > 1.0:   # ignore the tail of the touch that hit SLEEP NOW
+                self.wake()                          # the waking touch doesn't press anything
+            return
         now = time.time()
         if now - self.last_tap < 0.15:      # debounce double-fired touch events
             return
@@ -2422,6 +2507,9 @@ class App:
                 if e.type == pygame.KEYDOWN:
                     if e.key in (pygame.K_ESCAPE, pygame.K_q):
                         return
+                    if self.asleep:
+                        self.wake()
+                        continue
                     if e.unicode and e.unicode in "12345":
                         self.view = VIEWS[int(e.unicode) - 1]
                     if e.key in (pygame.K_RIGHT, pygame.K_LEFT):
@@ -2441,6 +2529,13 @@ class App:
                 tx, ty = self.taps.get()
                 self.tap((int(tx * SCREEN_W), int(ty * SCREEN_H)))
 
+            if self.asleep:
+                clock.tick(5)
+                continue
+            if UI["sleep_min"] and time.time() - self.last_touch > UI["sleep_min"] * 60:
+                self.go_to_sleep()
+                continue
+
             planes, trails, source, last_ok, error = self.store.snapshot()
             self.update_tracking(planes)
             sel, _ = self.detail_target(planes)
@@ -2454,12 +2549,7 @@ class App:
                 self.last_cycle = time.time()
 
             self.draw(planes, trails, source, last_ok, error)
-            if self.fb:
-                self.fb.show(self.screen)
-            else:
-                if self.screen is not self.display:
-                    pygame.transform.smoothscale(self.screen, self.display.get_size(), self.display)
-                pygame.display.flip()
+            self.present()
             clock.tick(RADAR_FPS if self.view == "radar" and UI["sweep"] else 10)
 
             if self.args.screenshot and time.time() - start > self.args.shot_delay:

@@ -9,6 +9,8 @@ WorkingDirectory=__DIR__
 Environment=PYTHONUNBUFFERED=1
 # Hide the blinking text cursor so it doesn't flicker through the picture (runs as root).
 ExecStartPre=+/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink; setterm --cursor off > /dev/tty1 2>/dev/null; true'
+# Let SkyWatch switch the HDMI output off/on for sleep mode (sysfs permissions reset every boot).
+ExecStartPre=+/bin/sh -c 'chgrp video /sys/class/graphics/fb0/blank && chmod g+w /sys/class/graphics/fb0/blank; true'
 ExecStart=/usr/bin/python3 __DIR__/skywatch.py
 Restart=always
 RestartSec=5
