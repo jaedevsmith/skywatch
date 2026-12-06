@@ -107,6 +107,15 @@ SHIP_MAX_AGE_HOURS = 96                     # older than this = not shown at all
 SHIP_MAP_SHOW_STALE = False                 # stale ships stay in the list but are hidden on the map
 # ===============================================================================
 
+# Personal overrides live in local_config.py next to this file (git-ignored), e.g.
+#   HOME_LAT = 30.1234
+#   HOME_LON = -88.1234
+# so you can `git pull` updates without merge conflicts or committing your location.
+try:
+    from local_config import *  # noqa: F401,F403
+except ImportError:
+    pass
+
 SOURCES = [
     ("adsb.lol", "https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{nm}"),
     ("adsb.fi", "https://opendata.adsb.fi/api/v3/lat/{lat:.4f}/lon/{lon:.4f}/dist/{nm}"),

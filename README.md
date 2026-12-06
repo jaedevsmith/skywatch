@@ -39,7 +39,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
    sudo apt install -y git
    git clone https://github.com/jaedevsmith/skywatch.git
    cd skywatch
-   nano skywatch.py        # set HOME_LAT / HOME_LON to your location (top of the file)
+   printf 'HOME_LAT = 30.0000\nHOME_LON = -88.0000\n' > local_config.py   # your coordinates
    bash install.sh
    ```
    The install script:
@@ -52,7 +52,7 @@ To update later: `git pull && sudo systemctl restart skywatch`.
 
 ## Settings
 
-All at the top of `skywatch.py`:
+Defaults are at the top of `skywatch.py`. Put your own values in **`local_config.py`** (same folder, git-ignored). Any setting there overrides the default, and `git pull` won't touch it.
 
 | Setting | Default | What it does |
 |---|---|---|
