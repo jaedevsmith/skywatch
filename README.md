@@ -81,7 +81,8 @@ Defaults are at the top of `skywatch.py`. Put your own values in **`local_config
 | `PLACES`, `US_AIRPORTS`, `WORLD_AIRPORTS` | Gulf Coast presets | the places screen; add your own `(name, lat, lon)` |
 | `RANGE_MI`, `RANGE_STEPS` | 25 | starting aircraft range and the − / + steps |
 | `MAX_ALT_FT` / `MIN_ALT_FT` / `SHOW_GROUND` | 40000 / 0 / False | altitude filters |
-| `POLL_SECONDS` | 5 | how often aircraft positions refresh |
+| `POLL_SECONDS`, `POLL_IDLE_SECONDS` | 5, 30 | how often aircraft positions refresh on the plane screens, and on WX MAP / WEATHER / SHIPS / LOGBOOK. A feed that answers 429 (rate limited) is left alone for 5 to 60 minutes while the other one carries on |
+| `FOLLOW_POLL_SECONDS` | 60 | how often each followed aircraft is checked worldwide |
 | `AUTO_CYCLE_SECONDS` | 0 | e.g. 20 to rotate views when nobody's touching it |
 | `RADAR_FPS`, `SWEEP_DEG_PER_SEC` | 20, 45 | sweep smoothness and speed; lower the FPS if the Pi struggles |
 | `MIL_BANNER_SECONDS` | 20 | how long the military banner shows |
