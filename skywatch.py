@@ -261,7 +261,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "sleep_min": 0, "quiet": True, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
+UI = {"sweep": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
         "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
@@ -2249,7 +2249,7 @@ class App:
             banner = ("iss",)
         elif alerts and banner_view:
             banner = ("planes", alerts)
-        quiet = (self.view == "radar" and UI["quiet"] and not self.track and not self.move_mode and not planes
+        quiet = (self.view == "radar" and UI["quiet_auto"] and not self.track and not self.move_mode and not planes
                  and now - self.last_plane_seen > 60 and now > self.quiet_suppress and last_ok)
         if banner and self.view in ("list", "detail", "sky"):
             content.y += self.BANNER_H
@@ -3681,7 +3681,7 @@ class App:
         self.text("SCREEN", "sb", DIM, (x, y))
         y += 34
         for key, label in (("sweep", "Radar sweep"),
-                           ("quiet", "Clock & forecast screen when the sky is empty"),
+                           ("quiet_auto", "Switch the radar to the clock & forecast when the sky is empty"),
                            ("iss", "ISS pass countdown banner"),
                            ("wx_wake", "Severe weather warnings wake it from sleep"),
                            ("ghost_ships", "Show ghost ships (not heard in the last hour)")):
