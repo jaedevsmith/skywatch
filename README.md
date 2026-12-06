@@ -1,6 +1,6 @@
 # SkyWatch
 
-A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 HDMI display. It shows live planes overhead on a dark radar-style map, with routes, aircraft details and photos, military and emergency alerts, ships in Mobile Bay, and NEXRAD radar and GOES satellite weather overlays. Everything comes from free internet data, with no API keys and no SDR needed.
+A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 HDMI display. It shows live planes overhead on a dark radar-style map, with routes, flight progress and ETAs, aircraft photos, military and emergency alerts, a follow list that tracks chosen planes anywhere in the world, a logbook of everything that's flown over, ships in Mobile Bay, NEXRAD radar and GOES satellite overlays, NWS warnings, ISS passes, and a live night-sky chart. Everything comes from free internet data, with no API keys and no SDR needed.
 
 ![Radar view](docs/radar.png)
 
@@ -8,22 +8,32 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 |---|---|
 | ![List view](docs/list.png) | ![Detail view](docs/detail.png) |
 | ![Ships view](docs/ships.png) | ![Places screen](docs/places.png) |
+| ![Logbook](docs/logbook.png) | ![Night sky](docs/sky.png) |
+| ![Quiet-sky screen](docs/quiet.png) | ![Settings](docs/settings.png) |
 
 ## Features
 
 - **RADAR**: a dark map with range rings and a sweep. Planes are colored by altitude, point along their heading and leave trails. The nearest planes are listed on the right.
 - **LIST**: every plane in range, nearest first, with type, route, altitude, speed, distance and direction.
-- **DETAIL**: callsign, airline, route (e.g. ATL → MOB), altitude, speed, heading, climb rate, squawk, aircraft type, registration, owner and a photo when one exists. Tap the card to step to the next plane.
+- **DETAIL**: callsign, airline, route (e.g. ATL → MOB), a **progress bar with miles to go and ETA**, any FAA delay or ground stop at either airport, altitude, speed, heading, climb rate, squawk, aircraft type, registration, owner and a photo when one exists. Tap the card to step to the next plane.
 - **SHIPS**: AIS ship positions in Mobile Bay, with type, status, inbound or outbound in the ship channel, destination and size. Only ships heard in the last hour appear on the map.
 - **FOLLOW**: tap **☆ FOLLOW** on any plane's detail card, or add a tail number (or ICAO hex) on the FOLLOW tab. Followed aircraft are checked worldwide every 30 seconds and starred in gold everywhere. When one is airborne, SkyWatch **auto-tracks** it: the radar jumps to wherever it is and follows it, stepping the map along as it moves, with a gold banner and a **STOP** button. Tracking ends by itself when the plane lands. STOP pauses auto-tracking for every followed plane currently in the air, until each one lands. You can also TRACK one manually from the list or turn auto-track off.
+- **LOGBOOK**: every plane that passes over home is logged to SQLite (`~/.local/share/skywatch/logbook.db`). It shows today's count, types and busiest hour, a 14-day chart, records (closest pass, farthest origin and destination), and your **aircraft types collected**, with a "New type spotted" pop-up the first time a type flies over. Logging pauses while you're tracking or centered somewhere else.
+- **SKY**: a live chart of the sky over home, looking straight up with north at the top. Stars and constellations are at their real positions, plus the sun, the moon with its phase, bright satellites (sunlit ones in white) with the **ISS** in gold, and the planes overhead in red.
+- **Quiet-sky screen**: when no planes are in range, the radar turns into a big clock with the NWS forecast, the moon phase, sunrise and sunset, the next ISS pass, weather alerts and FAA airport delays. It switches back as soon as a plane appears. Tap it for the radar.
+- **NWS warnings**: Warnings get a flashing red banner and Watches an orange one; tap for the full text. Advisories show on the quiet-sky screen. Optionally, severe warnings wake the screen from sleep.
+- **ISS passes**: a countdown banner 10 minutes before a pass of 20° or higher (marked *visible* when it'll be sunlit in a dark sky). The ISS is drawn on the radar map when it's in view.
 - **Range** − / + in the top bar: 10 to 100 mi for aircraft, 3 to 35 mi for ships.
 - **Location** button: one-tap presets for home, local airports and bases, 24 major US airports and 18 world hubs, plus "tap the map to move".
 - **Radar / Sat** checkboxes: NOAA NEXRAD precipitation and NASA GOES-East satellite (true color by day, infrared at night), overlaid on the maps.
 - **Alerts:** emergency squawks (7500, 7600, 7700) get a red banner until you tap it. A new military aircraft gets an amber banner for 20 seconds and stays highlighted in the lists.
 - **Route sanity check:** route databases match by flight number and are often stale. If the plane's position and heading don't fit the listed route, it shows "Route unverified" instead of a wrong route.
-- **⚙ System screen:** WiFi scan and connect with an on-screen keyboard, device info, a **Radar sweep** on/off checkbox (off also lowers CPU use), **sleep mode**, and Restart app / Reboot / Shut down. Each of those three needs a second tap to confirm.
+- **⚙ Settings**, in three pages:
+  - **DISPLAY**: radar sweep, the quiet-sky screen, the ISS banner, waking for severe warnings, auto-sleep, SLEEP NOW, and **sleep on a schedule** (e.g. 10 PM to 7 AM; a touch wakes it temporarily).
+  - **FILTERS**: show or hide airliners, regional and business jets, light aircraft, helicopters and "other", by each plane's ADS-B category; hide planes with no known route; lowest and highest altitude. Emergencies, followed planes and the tracked plane always show.
+  - **WIFI & POWER**: WiFi scan and connect with an on-screen keyboard, device info, and Restart app / Reboot / Shut down. Each of those three needs a second tap to confirm.
 - **Sleep mode:** **SLEEP NOW** or **AUTO-SLEEP** after 5, 15, 30 or 60 minutes with no touch. The HDMI output turns off and all network activity pauses (aircraft, routes, ships, follow list, weather). Any touch wakes it and refreshes. The waking touch never presses a button. Follow-list auto-tracking is paused while asleep too.
-- Range, location and overlay choices are remembered across reboots (`~/.config/skywatch/settings.json`).
+- All settings are remembered across reboots (`~/.config/skywatch/settings.json`).
 
 ## Hardware
 
@@ -80,6 +90,10 @@ All free and keyless. Please be nice to them; the default poll rates are polite.
 - Ships: [Open Waters AIS](https://openwaters.io/ais/). Free AIS coverage of some ports, Mobile included, is spotty. Running your own receiver (RTL-SDR + [AIS-catcher](https://github.com/jvde-github/AIS-catcher)) gives much better results.
 - Weather radar: NOAA NEXRAD composite via the [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu) (US only)
 - Satellite: NASA [GIBS](https://www.earthdata.nasa.gov/gibs) GOES-East GeoColor (Americas only)
+- Forecast and warnings: [National Weather Service API](https://www.weather.gov/documentation/services-web-api) (US only)
+- Airport delays: [FAA NAS Status](https://nasstatus.faa.gov)
+- Satellite orbits: [CelesTrak](https://celestrak.org) "visual" group, with [AMSAT](https://www.amsat.org) and [ARISS](https://live.ariss.org) as fallbacks, propagated locally with [sgp4](https://pypi.org/project/sgp4/)
+- Star chart: [d3-celestial](https://github.com/ofrohn/d3-celestial) star, constellation and name data (BSD), downloaded once and cached
 - Base map: Esri World Dark Gray Canvas
 
 ## Development
@@ -89,7 +103,7 @@ Run it on any computer in a window, with fake aircraft:
 pip install pygame requests
 python3 skywatch.py --windowed --demo
 ```
-Keys: `1`–`4` switch views, `-` / `=` change range, `Esc` quits.
+Keys: `1`–`7` switch views, `-` / `=` change range, `Esc` quits.
 
 ## How it draws (and troubleshooting)
 

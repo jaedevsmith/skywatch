@@ -20,6 +20,7 @@ import calendar
 import io
 import itertools
 import json
+import sqlite3
 import subprocess
 import math
 import os
@@ -32,6 +33,12 @@ from collections import deque
 
 import pygame
 import requests
+
+try:
+    from sgp4.api import Satrec       # satellite orbits (apt: python3-sgp4)
+    HAVE_SGP4 = True
+except ImportError:
+    HAVE_SGP4 = False
 
 # ============================ SETTINGS - edit these ============================
 HOME_LAT = 30.6936            # your house (the "Home" button on the location screen) - set these!
@@ -137,6 +144,9 @@ WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satell
 USER_AGENT = "SkyWatch/1.0 (Raspberry Pi hobby aircraft display)"
 CACHE_DIR = os.path.expanduser("~/.cache/skywatch")
 SETTINGS_FILE = os.path.expanduser("~/.config/skywatch/settings.json")
+LOG_DB = os.path.expanduser("~/.local/share/skywatch/logbook.db")
+LOG_EVERY = 10                # seconds between logbook samples
+PASS_GAP = 1800               # a plane seen again after 30 min counts as a new pass
 
 EMERGENCY_SQUAWKS = {"7500": "HIJACK", "7600": "RADIO FAILURE", "7700": "EMERGENCY"}
 KT_TO_MPH = 1.15078
@@ -245,7 +255,19 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "sleep_min": 0}   # display options from the System screen
+UI = {"sweep": True, "sleep_min": 0, "quiet": True, "iss": True, "wx_wake": False,
+      "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
+FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
+        "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
+CAT_GROUPS = [   # (key, label, ADS-B emitter categories)
+    ("airliner", "Airliners", ("A3", "A4", "A5")),
+    ("regional", "Regional & business jets", ("A2", "A6")),
+    ("light", "Light aircraft", ("A1", "B1", "B4")),
+    ("heli", "Helicopters", ("A7",)),
+    ("other", "Other / unknown category", None),
+]
+MIN_ALT_STEPS = sorted({0, 500, 1000, 3000, 5000, 10000, MIN_ALT_FT})
+MAX_ALT_STEPS = sorted({5000, 10000, 20000, 30000, 40000, 50000, 60000, MAX_ALT_FT})
 FOLLOW = {"list": [], "auto": True}   # followed aircraft: [{"reg": "N942DZ", "hex": "ad14f9"}]
 TRACK_SAVED = {}              # the user's real center while tracking moves the map around
 STAR = "\u2605" if HAVE_DEJAVU else "*"
@@ -284,6 +306,12 @@ def load_settings():
         WX[k] = bool(d.get("wx_" + k, False))
     UI["sweep"] = bool(d.get("sweep", True))
     UI["sleep_min"] = d.get("sleep_min", 0) if d.get("sleep_min", 0) in SLEEP_STEPS else 0
+    for store, key in ((UI, "ui"), (FILT, "filters")):
+        for k, v in (d.get(key) or {}).items():
+            if k in store and type(v) is type(store[k]):
+                store[k] = v
+    if UI["sleep_min"] not in SLEEP_STEPS:
+        UI["sleep_min"] = 0
     FOLLOW["list"] = [e for e in d.get("follow", []) if isinstance(e, dict) and (e.get("reg") or e.get("hex"))]
     FOLLOW["auto"] = bool(d.get("follow_auto", True))
     if d.get("name") and d["name"] != HOME_NAME \
@@ -296,7 +324,7 @@ def save_settings():
         os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
         with open(SETTINGS_FILE, "w") as f:
             json.dump({"range": RANGE_MI, **(TRACK_SAVED or CENTER), **{"wx_" + k: v for k, v in WX.items()},
-                       "sweep": UI["sweep"], "sleep_min": UI["sleep_min"],
+                       "sweep": UI["sweep"], "sleep_min": UI["sleep_min"], "ui": UI, "filters": FILT,
                        "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"]}, f)
     except OSError as e:
         print("couldn't save settings:", e)
@@ -341,6 +369,32 @@ def route_plausible(p, route):
     return True
 
 
+def route_progress(p, route):
+    """(fraction flown, miles left, ETA epoch or None) for a believable route with airport coordinates."""
+    o, d = (route or {}).get("orig"), (route or {}).get("dest")
+    if not (o and d) or None in (o.get("lat"), o.get("lon"), d.get("lat"), d.get("lon")):
+        return None
+    if not route_plausible(p, route):
+        return None
+    flown = haversine_mi(o["lat"], o["lon"], p["lat"], p["lon"])
+    left = haversine_mi(p["lat"], p["lon"], d["lat"], d["lon"])
+    frac = flown / max(1e-6, flown + left)
+    eta = None
+    if p.get("gs") and p["gs"] > 60 and not p.get("ground"):
+        # cruise at current ground speed, plus up to ~10 min for descent, approach and landing
+        eta = time.time() + left / (p["gs"] * KT_TO_MPH) * 3600 + min(600, left * 6)
+    return frac, left, eta
+
+
+def fmt_clock(t):
+    return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
+
+
+def fmt_duration(sec):
+    m = max(0, int(sec // 60))
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+
+
 # ------------------------------------------------------------------ data store
 def normalize(a):
     lat, lon = a.get("lat"), a.get("lon")
@@ -353,9 +407,6 @@ def normalize(a):
     elif not isinstance(alt, (int, float)):
         alt = a.get("alt_geom")
     if ground and not SHOW_GROUND:
-        return None
-    if not ground and alt is not None and (alt > MAX_ALT_FT or alt < MIN_ALT_FT) \
-            and not is_followed_raw(a.get("r"), a.get("hex")):
         return None
     dist = haversine_mi(CENTER["lat"], CENTER["lon"], lat, lon)
     if dist > RANGE_MI:
@@ -385,6 +436,7 @@ def normalize(a):
         "squawk": sq,
         "emerg": emerg,
         "mil": bool((a.get("dbFlags") or 0) & 1),
+        "category": a.get("category") or "",
         "dist": dist,
         "brg": bearing_deg(CENTER["lat"], CENTER["lon"], lat, lon),
     }
@@ -722,6 +774,556 @@ class FollowWatcher(threading.Thread):
             self.check(e)
         except Exception:  # noqa: BLE001
             pass
+
+
+# ------------------------------------------------------------------ astronomy (sun, moon, sky positions)
+def julian(t):
+    return t / 86400.0 + 2440587.5
+
+
+def gmst_deg(t):
+    return (280.46061837 + 360.98564736629 * (julian(t) - 2451545.0)) % 360
+
+
+def _ecl_to_eq(lon, lat, eps):
+    lon, lat, eps = math.radians(lon), math.radians(lat), math.radians(eps)
+    ra = math.atan2(math.sin(lon) * math.cos(eps) - math.tan(lat) * math.sin(eps), math.cos(lon))
+    dec = math.asin(math.sin(lat) * math.cos(eps) + math.cos(lat) * math.sin(eps) * math.sin(lon))
+    return math.degrees(ra) % 360, math.degrees(dec)
+
+
+def sun_pos(t):
+    """(ra, dec, ecliptic longitude) in degrees; good to ~0.01 deg."""
+    d = julian(t) - 2451545.0
+    g = math.radians(357.529 + 0.98560028 * d)
+    lon = (280.459 + 0.98564736 * d + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g)) % 360
+    ra, dec = _ecl_to_eq(lon, 0.0, 23.439 - 0.00000036 * d)
+    return ra, dec, lon
+
+
+def moon_pos(t):
+    """(ra, dec, ecliptic longitude) in degrees; good to a few tenths of a degree."""
+    d = julian(t) - 2451545.0
+    L = 218.316 + 13.176396 * d
+    M = math.radians(134.963 + 13.064993 * d)
+    F = math.radians(93.272 + 13.229350 * d)
+    D = math.radians(297.850 + 12.190749 * d)
+    Ms = math.radians(357.529 + 0.98560028 * d)
+    lon = (L + 6.289 * math.sin(M) + 1.274 * math.sin(2 * D - M) + 0.658 * math.sin(2 * D)
+           + 0.214 * math.sin(2 * M) - 0.186 * math.sin(Ms) - 0.114 * math.sin(2 * F)) % 360
+    lat = 5.128 * math.sin(F)
+    ra, dec = _ecl_to_eq(lon, lat, 23.439 - 0.00000036 * d)
+    return ra, dec, lon
+
+
+def altaz(ra, dec, t, lat, lon):
+    """Equatorial -> horizontal. Azimuth is degrees east of north."""
+    h = math.radians((gmst_deg(t) + lon - ra) % 360)
+    la, de = math.radians(lat), math.radians(dec)
+    alt = math.asin(math.sin(la) * math.sin(de) + math.cos(la) * math.cos(de) * math.cos(h))
+    az = math.atan2(-math.sin(h) * math.cos(de), math.cos(la) * math.sin(de) - math.sin(la) * math.cos(de) * math.cos(h))
+    return math.degrees(alt), math.degrees(az) % 360
+
+
+MOON_NAMES = ["New moon", "Waxing crescent", "First quarter", "Waxing gibbous", "Full moon", "Waning gibbous",
+              "Last quarter", "Waning crescent"]
+
+
+def moon_phase(t):
+    """(phase 0..1 where 0 = new and 0.5 = full, illuminated fraction, name)."""
+    f = ((moon_pos(t)[2] - sun_pos(t)[2]) % 360) / 360.0
+    return f, (1 - math.cos(2 * math.pi * f)) / 2, MOON_NAMES[int((f * 8) + 0.5) % 8]
+
+
+def sun_events(lat, lon, t=None):
+    """Today's (sunrise, sunset) epoch seconds, local day."""
+    lt = time.localtime(t)
+    day0 = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    rise = sett = None
+    prev = None
+    for m in range(0, 24 * 60 + 1, 5):
+        tt = day0 + m * 60
+        ra, dec, _ = sun_pos(tt)
+        a = altaz(ra, dec, tt, lat, lon)[0] + 0.833
+        if prev is not None:
+            if prev[1] < 0 <= a and rise is None:
+                rise = prev[0] + (tt - prev[0]) * (-prev[1]) / (a - prev[1])
+            elif prev[1] >= 0 > a and sett is None:
+                sett = prev[0] + (tt - prev[0]) * prev[1] / (prev[1] - a)
+        prev = (tt, a)
+    return rise, sett
+
+
+def draw_moon(surf, center, r, phase, lit=(240, 236, 220), dark=(45, 48, 60)):
+    """Moon disc with the terminator drawn for the given phase (0 new .. 0.5 full .. 1 new)."""
+    cx, cy = center
+    pygame.draw.circle(surf, dark, center, r)
+    c = math.cos(2 * math.pi * phase)
+    left, right = [], []
+    for i in range(-r, r + 1):
+        w = math.sqrt(max(0, r * r - i * i))
+        if phase <= 0.5:      # waxing: lit on the right (northern hemisphere view)
+            a, b = w * c, w
+        else:
+            a, b = -w, -w * c
+        left.append((cx + a, cy + i))
+        right.append((cx + b, cy + i))
+    pts = left + right[::-1]
+    if len(pts) > 2:
+        pygame.draw.polygon(surf, lit, pts)
+    pygame.draw.circle(surf, (90, 90, 100), center, r, 1)
+
+
+# ------------------------------------------------------------------ satellites (ISS + bright satellites)
+TLE_SOURCES = [
+    ("celestrak", "https://celestrak.org/NORAD/elements/gp.php?GROUP=visual&FORMAT=tle"),
+    ("amsat", "https://www.amsat.org/tle/current/nasabare.txt"),
+]
+ISS_TLE_URL = "https://live.ariss.org/iss.txt"
+EARTH_R = 6371.0
+
+
+def observer_ecef(lat, lon, h_km=0.0):
+    a, e2 = 6378.137, 0.00669437999
+    la, lo = math.radians(lat), math.radians(lon)
+    n = a / math.sqrt(1 - e2 * math.sin(la) ** 2)
+    return ((n + h_km) * math.cos(la) * math.cos(lo), (n + h_km) * math.cos(la) * math.sin(lo),
+            (n * (1 - e2) + h_km) * math.sin(la))
+
+
+def sat_state(sat, t):
+    """(ECEF km, TEME km) or None."""
+    jd = julian(t)
+    e, r, _ = sat.sgp4(math.floor(jd), jd - math.floor(jd))
+    if e:
+        return None
+    th = math.radians(gmst_deg(t))
+    c, s_ = math.cos(th), math.sin(th)
+    return (c * r[0] + s_ * r[1], -s_ * r[0] + c * r[1], r[2]), r
+
+
+def look(ecef, lat, lon, obs):
+    """Elevation and azimuth (deg) and range (km) of an ECEF point from the observer."""
+    dx, dy, dz = ecef[0] - obs[0], ecef[1] - obs[1], ecef[2] - obs[2]
+    la, lo = math.radians(lat), math.radians(lon)
+    e = -math.sin(lo) * dx + math.cos(lo) * dy
+    n = -math.sin(la) * math.cos(lo) * dx - math.sin(la) * math.sin(lo) * dy + math.cos(la) * dz
+    u = math.cos(la) * math.cos(lo) * dx + math.cos(la) * math.sin(lo) * dy + math.sin(la) * dz
+    return math.degrees(math.atan2(u, math.hypot(e, n))), math.degrees(math.atan2(e, n)) % 360, \
+        math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def subpoint(ecef):
+    x, y, z = ecef
+    gc = math.atan2(z, math.hypot(x, y))
+    gd = math.atan(math.tan(gc) / (1 - 0.00669437999))        # geocentric -> geodetic latitude
+    return math.degrees(gd), math.degrees(math.atan2(y, x)), math.sqrt(x * x + y * y + z * z) - EARTH_R
+
+
+def sunlit(teme, t):
+    ra, dec, _ = sun_pos(t)
+    ra, dec = math.radians(ra), math.radians(dec)
+    sv = (math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec))
+    proj = sum(a * b for a, b in zip(teme, sv))
+    if proj > 0:
+        return True
+    perp = math.sqrt(max(0.0, sum(a * a for a in teme) - proj * proj))
+    return perp > EARTH_R
+
+
+class Satellites(threading.Thread):
+    """Downloads TLEs twice a day and predicts ISS passes over home."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.session = session
+        self.sats = []           # [(name, Satrec, norad)]
+        self.iss = None
+        self.passes = []         # upcoming ISS passes over home
+        self.fetched = 0
+        self.cache = os.path.join(CACHE_DIR, "tle.txt")
+
+    @staticmethod
+    def parse(text):
+        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+        out = []
+        for i in range(len(lines) - 2):
+            if lines[i + 1].startswith("1 ") and lines[i + 2].startswith("2 "):
+                try:
+                    out.append((lines[i].strip(), Satrec.twoline2rv(lines[i + 1], lines[i + 2]),
+                                int(lines[i + 1][2:7])))
+                except Exception:  # noqa: BLE001
+                    pass
+        return out
+
+    def load(self, text):
+        sats = self.parse(text)
+        if not any(n == 25544 for _, _, n in sats):
+            try:
+                sats += self.parse(self.session.get(ISS_TLE_URL, timeout=15).text)
+            except Exception:  # noqa: BLE001
+                pass
+        self.sats = sats
+        self.iss = next((s_ for _, s_, n in sats if n == 25544), None)
+
+    def run(self):
+        if not HAVE_SGP4:
+            print("python3-sgp4 not installed - ISS and satellites disabled")
+            return
+        try:
+            if os.path.exists(self.cache):
+                self.load(open(self.cache).read())
+                self.fetched = os.path.getmtime(self.cache)
+        except Exception:  # noqa: BLE001
+            pass
+        last_pred = 0
+        while True:
+            wait_awake()
+            if time.time() - self.fetched > 12 * 3600:
+                for name, url in TLE_SOURCES:
+                    try:
+                        r = self.session.get(url, timeout=20)
+                        r.raise_for_status()
+                        if len(self.parse(r.text)) > 5:
+                            os.makedirs(CACHE_DIR, exist_ok=True)
+                            with open(self.cache, "w") as f:
+                                f.write(r.text)
+                            self.load(r.text)
+                            self.fetched = time.time()
+                            break
+                    except Exception as e:  # noqa: BLE001
+                        print("TLE", name, "failed:", e)
+                if not self.fetched:
+                    self.fetched = time.time() - 11 * 3600     # retry in an hour
+            if self.iss and time.time() - last_pred > 600:
+                self.passes = self.predict(self.iss, time.time(), 26 * 3600)
+                last_pred = time.time()
+            time.sleep(20)
+
+    @staticmethod
+    def predict(sat, start, span, step=30):
+        obs = observer_ecef(HOME_LAT, HOME_LON)
+        passes, cur = [], None
+        t = start
+        while t < start + span:
+            st = sat_state(sat, t)
+            if st:
+                el, az, _ = look(st[0], HOME_LAT, HOME_LON, obs)
+                if el > 0:
+                    if cur is None:
+                        cur = {"rise": t, "rise_az": az, "max_el": el, "max_t": t, "max_az": az}
+                    if el > cur["max_el"]:
+                        cur.update(max_el=el, max_t=t, max_az=az)
+                elif cur:
+                    cur.update(set=t, set_az=az)
+                    if cur["max_el"] >= 10:
+                        ms = sat_state(sat, cur["max_t"])
+                        ra, dec, _ = sun_pos(cur["max_t"])
+                        sun_alt = altaz(ra, dec, cur["max_t"], HOME_LAT, HOME_LON)[0]
+                        cur["visible"] = bool(ms and sunlit(ms[1], cur["max_t"]) and sun_alt < -6)
+                        passes.append(cur)
+                    cur = None
+            t += step
+        return passes
+
+    def iss_now(self):
+        """(lat, lon, alt_km, el, az) right now, or None."""
+        if not self.iss:
+            return None
+        st = sat_state(self.iss, time.time())
+        if not st:
+            return None
+        la, lo, h = subpoint(st[0])
+        el, az, _ = look(st[0], HOME_LAT, HOME_LON, observer_ecef(HOME_LAT, HOME_LON))
+        return la, lo, h, el, az
+
+
+# ------------------------------------------------------------------ night-sky catalog
+SKY_DATA = "https://cdn.jsdelivr.net/gh/ofrohn/d3-celestial@master/data/"
+SKY_MAG_LIMIT = 5.0
+BRIGHT_STAR_NAMES = {7588: "Achernar", 21421: "Aldebaran", 24436: "Rigel", 24608: "Capella", 27989: "Betelgeuse",
+                     30438: "Canopus", 32349: "Sirius", 33579: "Adhara", 36850: "Castor", 37279: "Procyon",
+                     37826: "Pollux", 49669: "Regulus", 60718: "Acrux", 61084: "Gacrux", 62434: "Mimosa",
+                     65474: "Spica", 68702: "Hadar", 69673: "Arcturus", 71683: "Rigil Kentaurus",
+                     80763: "Antares", 91262: "Vega", 97649: "Altair", 102098: "Deneb", 113368: "Fomalhaut",
+                     11767: "Polaris"}
+
+
+class SkyCatalog(threading.Thread):
+    """Star, constellation-line and constellation-name data from d3-celestial (BSD), cached to disk."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.session = session
+        self.stars, self.lines, self.names = [], [], []
+        self.ready = False
+
+    def _json(self, name):
+        path = os.path.join(CACHE_DIR, "sky", name)
+        if not os.path.exists(path):
+            r = self.session.get(SKY_DATA + name, timeout=60)
+            r.raise_for_status()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(r.content)
+        with open(path) as f:
+            return json.load(f)
+
+    def run(self):
+        while not self.ready:
+            wait_awake()
+            try:
+                stars = []
+                for f in self._json("stars.6.json")["features"]:
+                    mag = f["properties"]["mag"]
+                    if mag <= SKY_MAG_LIMIT:
+                        ra, dec = f["geometry"]["coordinates"]
+                        try:
+                            bv = float(f["properties"].get("bv") or 0.6)
+                        except ValueError:
+                            bv = 0.6
+                        stars.append((ra % 360, dec, mag, bv, f.get("id")))
+                lines = []
+                for f in self._json("constellations.lines.json")["features"]:
+                    for seg in f["geometry"]["coordinates"]:
+                        lines += [((a[0] % 360, a[1]), (b[0] % 360, b[1])) for a, b in zip(seg, seg[1:])]
+                names = [(f["properties"]["name"], f["geometry"]["coordinates"][0] % 360,
+                          f["geometry"]["coordinates"][1]) for f in self._json("constellations.json")["features"]]
+                self.stars, self.lines, self.names = stars, lines, names
+                self.ready = True
+            except Exception as e:  # noqa: BLE001
+                print("sky catalog failed:", e)
+                time.sleep(120)
+
+
+# ------------------------------------------------------------------ NWS forecast + warnings, FAA airport status
+NWS_SEVERITY = {"Extreme": 0, "Severe": 1, "Moderate": 2, "Minor": 3, "Unknown": 4}
+
+
+def parse_iso(s):
+    """'2026-12-06T06:00:00-06:00' -> epoch seconds."""
+    try:
+        t = calendar.timegm(time.strptime(s[:19], "%Y-%m-%dT%H:%M:%S"))
+        if len(s) >= 25 and s[19] in "+-":
+            sign = 1 if s[19] == "+" else -1
+            t -= sign * (int(s[20:22]) * 3600 + int(s[23:25]) * 60)
+        return t
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
+class WxService(threading.Thread):
+    """NWS forecast and alerts for home (api.weather.gov) plus FAA airport delays (nasstatus.faa.gov)."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.session = session
+        self.forecast, self.now, self.alerts, self.faa = [], None, [], {}
+        self.urls = None
+        self.wake_request = False
+        self._seen_warnings = set()
+
+    def run(self):
+        due = {"alerts": 0, "forecast": 0, "faa": 0}
+        while True:
+            now = time.time()
+            asleep = SLEEPING.is_set()
+            for job, every in (("alerts", 120), ("forecast", 1800), ("faa", 300)):
+                if asleep and not (job == "alerts" and UI["wx_wake"]):
+                    continue          # sleeping = no network, except opted-in warning checks
+                if now >= due[job]:
+                    try:
+                        getattr(self, "_" + job)()
+                        due[job] = now + every
+                    except Exception as e:  # noqa: BLE001
+                        print(f"{job} failed:", e)
+                        due[job] = now + 60
+            time.sleep(10)
+
+    def _get(self, url, **kw):
+        r = self.session.get(url, timeout=20, headers={"Accept": "application/geo+json"}, **kw)
+        r.raise_for_status()
+        return r
+
+    def _forecast(self):
+        if not self.urls:
+            p = self._get(f"https://api.weather.gov/points/{HOME_LAT:.4f},{HOME_LON:.4f}").json()["properties"]
+            self.urls = (p["forecast"], p["forecastHourly"])
+        periods = self._get(self.urls[0]).json()["properties"]["periods"]
+        self.forecast = [{"name": x["name"], "temp": x["temperature"], "unit": x["temperatureUnit"],
+                          "short": x["shortForecast"], "day": x.get("isDaytime", True),
+                          "pop": (x.get("probabilityOfPrecipitation") or {}).get("value")} for x in periods[:4]]
+        h = self._get(self.urls[1]).json()["properties"]["periods"][0]
+        self.now = {"temp": h["temperature"], "unit": h["temperatureUnit"], "short": h["shortForecast"],
+                    "wind": f"{h.get('windDirection', '')} {h.get('windSpeed', '')}".strip()}
+
+    def _alerts(self):
+        feats = self._get(f"https://api.weather.gov/alerts/active?point={HOME_LAT:.4f},{HOME_LON:.4f}").json()
+        out = []
+        for f in feats.get("features", []):
+            pr = f["properties"]
+            out.append({"id": pr.get("id"), "event": pr.get("event", "Alert"), "severity": pr.get("severity"),
+                        "headline": pr.get("headline") or "", "desc": pr.get("description") or "",
+                        "instr": pr.get("instruction") or "", "expires": parse_iso(pr.get("ends") or pr.get("expires"))})
+        out.sort(key=lambda a: (NWS_SEVERITY.get(a["severity"], 4), "Warning" not in a["event"]))
+        self.alerts = out
+        for a in out:
+            if a["event"].endswith("Warning") and a["severity"] in ("Extreme", "Severe") \
+                    and a["id"] not in self._seen_warnings:
+                self._seen_warnings.add(a["id"])
+                self.wake_request = True
+
+    def _faa(self):
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(self.session.get("https://nasstatus.faa.gov/api/airport-status-information",
+                                              timeout=20).content)
+        out = {}
+        for dt in root.findall("Delay_type"):
+            name = (dt.findtext("Name") or "").strip()
+            if "Closure" in name:
+                continue                                   # mostly long-running NOTAMs, not delays
+            for el in dt.iter():
+                arpt = el.findtext("ARPT")
+                if not arpt or el.find("ARPT") is None:
+                    continue
+                reason = (el.findtext("Reason") or "").replace("WX:", "weather: ").strip().lower()
+                if "Ground Stop" in name:
+                    txt = "Ground stop" + (f" until {el.findtext('End_Time')}" if el.findtext("End_Time") else "")
+                elif "Ground Delay" in name:
+                    txt = f"Ground delay program, avg {el.findtext('Avg') or '?'}"
+                else:
+                    ad = el.find("Arrival_Departure")
+                    if ad is not None:
+                        txt = f"{ad.get('Type', 'Arrival/departure')} delays {ad.findtext('Min') or ''}" \
+                              f"-{ad.findtext('Max') or ''}"
+                    else:
+                        txt = name
+                out.setdefault(arpt.strip().upper(), []).append(txt + (f" ({reason})" if reason else ""))
+        self.faa = out
+
+
+# ------------------------------------------------------------------ logbook (sightings history)
+class Logbook(threading.Thread):
+    """SQLite history of every plane that passes over home. All DB work happens on this thread."""
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS passes(id INTEGER PRIMARY KEY, hex TEXT, reg TEXT, callsign TEXT, airline TEXT,
+        type TEXT, typedesc TEXT, category TEXT, mil INTEGER, first_seen REAL, last_seen REAL, min_dist REAL,
+        min_alt INTEGER, min_slant REAL, orig TEXT, dest TEXT, orig_dist REAL, dest_dist REAL, day TEXT);
+    CREATE INDEX IF NOT EXISTS passes_day ON passes(day);
+    CREATE INDEX IF NOT EXISTS passes_hex ON passes(hex, last_seen);
+    CREATE TABLE IF NOT EXISTS types(type TEXT PRIMARY KEY, typedesc TEXT, first_seen REAL, example TEXT);
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.q = queue.Queue()
+        self.events = queue.Queue()
+        self.want_stats = threading.Event()
+        self.stats = None
+        self.started = time.time()
+        self.batches = 0
+
+    def run(self):
+        os.makedirs(os.path.dirname(LOG_DB), exist_ok=True)
+        db = sqlite3.connect(LOG_DB)
+        db.executescript(self.SCHEMA)
+        self.fresh = db.execute("SELECT COUNT(*) FROM types").fetchone()[0] == 0
+        self.active = {h: {"id": i, "last": ls, "slant": ms, "orig": o}
+                       for h, i, ls, ms, o in db.execute(
+                           "SELECT hex, id, last_seen, min_slant, orig FROM passes WHERE last_seen > ?",
+                           (time.time() - PASS_GAP,))}
+        stats_at = 0
+        while True:
+            try:
+                item = self.q.get(timeout=2)
+            except queue.Empty:
+                item = None
+            try:
+                if item:
+                    self._log(db, *item)
+                if self.want_stats.is_set() and time.time() - stats_at > 15:
+                    self.stats = self._stats(db)
+                    stats_at = time.time()
+                    self.want_stats.clear()
+            except Exception as e:  # noqa: BLE001 - never let the logbook take the display down
+                print("logbook error:", e)
+
+    def _log(self, db, t, rows):
+        day = time.strftime("%Y-%m-%d", time.localtime(t))
+        new_types = []
+        for r in rows:
+            slant = math.hypot(r["dist"] * 5280, r["alt"] or 0)
+            a = self.active.get(r["hex"])
+            if a and t - a["last"] < PASS_GAP:
+                a["last"] = t
+                sets, args = ["last_seen=?"], [t]
+                if slant < a["slant"]:
+                    a["slant"] = slant
+                    sets += ["min_dist=?", "min_alt=?", "min_slant=?"]
+                    args += [r["dist"], r["alt"], slant]
+                if r["orig"] and not a["orig"]:
+                    a["orig"] = r["orig"]
+                    sets += ["orig=?", "dest=?", "orig_dist=?", "dest_dist=?", "airline=?"]
+                    args += [r["orig"], r["dest"], r["orig_dist"], r["dest_dist"], r["airline"]]
+                if r["type"]:
+                    sets += ["type=COALESCE(NULLIF(type,''),?)", "typedesc=COALESCE(NULLIF(typedesc,''),?)"]
+                    args += [r["type"], r["typedesc"]]
+                db.execute(f"UPDATE passes SET {', '.join(sets)} WHERE id=?", args + [a["id"]])
+            else:
+                cur = db.execute(
+                    "INSERT INTO passes(hex, reg, callsign, airline, type, typedesc, category, mil, first_seen, "
+                    "last_seen, min_dist, min_alt, min_slant, orig, dest, orig_dist, dest_dist, day) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (r["hex"], r["reg"], r["callsign"], r["airline"], r["type"], r["typedesc"], r["category"],
+                     int(r["mil"]), t, t, r["dist"], r["alt"], slant, r["orig"], r["dest"], r["orig_dist"],
+                     r["dest_dist"], day))
+                self.active[r["hex"]] = {"id": cur.lastrowid, "last": t, "slant": slant, "orig": r["orig"]}
+            if r["type"]:
+                cur = db.execute("INSERT OR IGNORE INTO types(type, typedesc, first_seen, example) VALUES (?,?,?,?)",
+                                 (r["type"], r["typedesc"], t, r["reg"] or r["callsign"]))
+                if cur.rowcount:
+                    new_types.append(r)
+                elif r["typedesc"]:
+                    db.execute("UPDATE types SET typedesc=? WHERE type=? AND COALESCE(typedesc,'')=''",
+                               (r["typedesc"], r["type"]))
+        db.commit()
+        self.batches += 1
+        quiet_start = self.batches <= 1 or (self.fresh and time.time() - self.started < 600)
+        if new_types and not quiet_start:
+            self.events.put(new_types)
+        for h in [h for h, a in self.active.items() if t - a["last"] > PASS_GAP]:
+            del self.active[h]
+
+    def _stats(self, db):
+        q = lambda sql, *a: db.execute(sql, a).fetchall()   # noqa: E731
+        today = time.strftime("%Y-%m-%d")
+        st = {"today": today}
+        st["today_count"], st["today_types"], st["today_mil"] = q(
+            "SELECT COUNT(*), COUNT(DISTINCT NULLIF(type,'')), COALESCE(SUM(mil),0) FROM passes WHERE day=?",
+            today)[0]
+        hours = dict(q("SELECT strftime('%H', first_seen, 'unixepoch', 'localtime'), COUNT(*) FROM passes "
+                       "WHERE day=? GROUP BY 1", today))
+        st["busiest_hour"] = int(max(hours, key=hours.get)) if hours else None
+        per_day = dict(q("SELECT day, COUNT(*) FROM passes WHERE first_seen > ? GROUP BY day",
+                         time.time() - 15 * 86400))
+        st["days"] = [(time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400)),) for i in range(13, -1, -1)]
+        st["days"] = [(d, per_day.get(d, 0)) for (d,) in st["days"]]
+        st["total"], st["since"] = q("SELECT COUNT(*), MIN(first_seen) FROM passes")[0]
+        cols = "COALESCE(NULLIF(callsign,''), reg, hex), type, min_dist, min_alt, first_seen, orig, dest, " \
+               "orig_dist, dest_dist"
+        st["closest"] = (q(f"SELECT {cols} FROM passes WHERE min_alt > 0 ORDER BY min_slant LIMIT 1") or [None])[0]
+        st["far_orig"] = (q(f"SELECT {cols} FROM passes WHERE orig_dist IS NOT NULL ORDER BY orig_dist DESC LIMIT 1")
+                          or [None])[0]
+        st["far_dest"] = (q(f"SELECT {cols} FROM passes WHERE dest_dist IS NOT NULL ORDER BY dest_dist DESC LIMIT 1")
+                          or [None])[0]
+        st["types_total"] = q("SELECT COUNT(*) FROM types")[0][0]
+        st["newest"] = q("SELECT type, typedesc, first_seen FROM types ORDER BY first_seen DESC LIMIT 6")
+        st["top_types"] = q("SELECT type, MAX(typedesc), COUNT(*) FROM passes WHERE type != '' "
+                            "GROUP BY type ORDER BY 3 DESC LIMIT 6")
+        st["top_airlines"] = q("SELECT COALESCE(MAX(airline), substr(callsign,1,3)), COUNT(*) FROM passes "
+                               "WHERE day=? AND callsign GLOB '[A-Z][A-Z][A-Z][0-9]*' GROUP BY substr(callsign,1,3) "
+                               "ORDER BY 2 DESC LIMIT 5", today)
+        return st
 
 
 # ------------------------------------------------------------------ weather overlays
@@ -1140,7 +1742,8 @@ class TouchReader(threading.Thread):
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
-VIEWS = ["radar", "list", "detail", "ships", "follow"]
+VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky"]
+TAB_LABELS = {"log": "LOGBOOK"}
 
 
 class App:
@@ -1181,6 +1784,7 @@ class App:
         self.f = {
             "xs": font(14), "s": font(17), "sb": font(17, True), "m": font(21), "mb": font(22, True),
             "lb": font(28, True), "xl": font(44, True), "xxl": font(60, True), "lc": font(20, True, True),
+            "huge": font(124, True), "xsb": font(14, True),
         }
         session = make_session()
         self.store = Store()
@@ -1191,7 +1795,25 @@ class App:
         self.weather.start()
         self.follow = FollowWatcher(session)
         self.follow.start()
+        self.wx = WxService(session)
+        self.wx.start()
+        self.satellites = Satellites(session)
+        self.satellites.start()
+        self.sky = SkyCatalog(session)
+        self.sky.start()
+        self.sky_layer = None          # (made_at, surface, named-star labels)
+        self.sky_sats = (0, [])
+        self.wx_dismissed = set()
+        self.wx_open = None
+        self.last_plane_seen = time.time()
+        self.quiet_suppress = 0
+        self.logbook = Logbook()
+        if not args.demo:                 # don't pollute the real logbook with fake planes
+            self.logbook.start()
+        self.last_log = 0
         self.asleep = False
+        self.sched_slept = False
+        self.sys_page = "display"
         self.track = None
         self.track_dismissed = {}
         self.toast = None
@@ -1253,9 +1875,10 @@ class App:
                                           range_mi=self.ship_range)
         return m
 
-    def go_to_sleep(self):
+    def go_to_sleep(self, scheduled=False):
         if self.asleep:
             return
+        self.sched_slept = scheduled
         self.asleep = True
         self.slept_at = time.time()
         SLEEPING.set()
@@ -1279,6 +1902,7 @@ class App:
         SLEEPING.clear()
         FEED_WAKE.set()
         self.asleep = False
+        self.sched_slept = False
         self.last_touch = self.last_tap = time.time()
         self.show_toast("Waking up - refreshing data" + ELL, 3)
 
@@ -1294,6 +1918,63 @@ class App:
             if self.screen is not self.display:
                 pygame.transform.smoothscale(self.screen, self.display.get_size(), self.display)
             pygame.display.flip()
+
+    def plane_group(self, p):
+        for key, _, codes in CAT_GROUPS:
+            if codes and p.get("category") in codes:
+                return key
+        return "other"
+
+    def apply_filters(self, planes):
+        out = []
+        for p in planes:
+            if p["emerg"] or self.followed(p) or (self.track and p["hex"] == self.track["hex"]):
+                out.append(p)
+                continue
+            if not FILT[self.plane_group(p)]:
+                continue
+            if not p["ground"] and p["alt"] is not None and not (FILT["min_alt"] <= p["alt"] <= FILT["max_alt"]):
+                continue
+            if FILT["no_route"]:
+                cs = p["callsign"]
+                if not cs or (cs in self.lookups.routes and not self.route_codes(p)):
+                    continue       # lookup finished and there's no believable route
+            out.append(p)
+        return out
+
+    def toggle(self, store, key):
+        store[key] = not store[key]
+        save_settings()
+
+    def cycle(self, store, key, steps):
+        i = steps.index(store[key]) if store[key] in steps else -1
+        store[key] = steps[(i + 1) % len(steps)]
+        save_settings()
+
+    @staticmethod
+    def in_sleep_window(t=None):
+        h = time.localtime(t).tm_hour
+        a, b = UI["sched_start"], UI["sched_end"]
+        return (a <= h < b) if a < b else (h >= a or h < b) if a != b else False
+
+    def checkbox(self, x, y, label, on, fn, font="mb", maxw=None):
+        scr = self.screen
+        cb = pygame.Rect(x, y, 26, 26)
+        pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, cb, border_radius=5)
+        pygame.draw.rect(scr, ACCENT if on else GRID, cb, 2, border_radius=5)
+        if on:
+            pygame.draw.lines(scr, (255, 255, 255), False,
+                              [(cb.x + 5, cb.y + 13), (cb.x + 11, cb.y + 19), (cb.x + 21, cb.y + 7)], 3)
+        lr = self.text(label, font, TEXT if on else DIM, (cb.right + 10, cb.centery + 1), "midleft", maxw=maxw)
+        self.hit(pygame.Rect(x - 6, y - 8, lr.right - x + 16, cb.h + 16), fn)
+        return lr
+
+    def value_button(self, r, title, value, fn, active=True):
+        pygame.draw.rect(self.screen, PANEL2, r, border_radius=8)
+        pygame.draw.rect(self.screen, ACCENT if active else GRID, r, 1, border_radius=8)
+        self.text(title, "xs", DIM, (r.x + 10, r.y + 5))
+        self.text(value, "sb", TEXT if active else DIM, (r.x + 10, r.y + 22), maxw=r.w - 16)
+        self.hit(r, fn)
 
     def toggle_sweep(self):
         UI["sweep"] = not UI["sweep"]
@@ -1410,13 +2091,38 @@ class App:
         content = pygame.Rect(0, self.TOP_H, SCREEN_W, SCREEN_H - self.TOP_H - self.TAB_H)
         if self.view != "radar":
             self.move_mode = False
-        track_banner = self.track and self.view in ("radar", "list", "detail")
-        if (alerts or track_banner) and self.view not in ("radar", "places", "ships", "system", "keyboard",
-                                                          "follow"):
+        if planes:
+            self.last_plane_seen = now
+        banner_view = self.view in ("radar", "list", "detail", "sky")
+        wxa = next((a for a in self.wx.alerts if ("Warning" in a["event"] or "Watch" in a["event"])
+                    and a["id"] not in self.wx_dismissed), None) if banner_view else None
+        emerg = [p for p in alerts if p["emerg"]]
+        banner = None
+        if self.move_mode:
+            banner = ("move",)
+        elif wxa and "Warning" in wxa["event"]:
+            banner = ("wx", wxa)
+        elif emerg and banner_view:
+            banner = ("planes", alerts)
+        elif self.track and banner_view:
+            banner = ("track",)
+        elif wxa:
+            banner = ("wx", wxa)
+        elif banner_view and self.iss_banner_text():
+            banner = ("iss",)
+        elif alerts and banner_view:
+            banner = ("planes", alerts)
+        quiet = (self.view == "radar" and UI["quiet"] and not self.track and not self.move_mode and not planes
+                 and now - self.last_plane_seen > 60 and now > self.quiet_suppress and last_ok)
+        if banner and self.view in ("list", "detail", "sky"):
             content.y += self.BANNER_H
             content.h -= self.BANNER_H
 
-        if self.view == "radar":
+        if self.wx_open:
+            self.draw_wx_alert(content)
+        elif quiet:
+            self.draw_quiet(content)
+        elif self.view == "radar":
             self.draw_radar(planes, trails, error, last_ok)
         elif self.view == "list":
             self.draw_list(planes, content)
@@ -1430,15 +2136,28 @@ class App:
             self.draw_keyboard(content)
         elif self.view == "follow":
             self.draw_follow(content)
+        elif self.view == "log":
+            self.draw_log(content)
+        elif self.view == "sky":
+            self.draw_sky(content, self.store.snapshot()[0])
         else:
             self.draw_detail(planes, content)
 
-        if self.move_mode:
+        bw = SCREEN_W if (self.view != "radar" or quiet) else self.radar_rect.w
+        if self.wx_open:
+            pass
+        elif not banner:
+            pass
+        elif banner[0] == "move":
             self.draw_move_banner()
-        elif track_banner:
-            self.draw_track_banner(planes, self.radar_rect.w if self.view == "radar" else SCREEN_W)
-        elif alerts and self.view not in ("places", "ships", "system", "keyboard", "follow"):
-            self.draw_banner(alerts, now)
+        elif banner[0] == "wx":
+            self.draw_wx_banner(banner[1], bw, now)
+        elif banner[0] == "track":
+            self.draw_track_banner(planes, bw)
+        elif banner[0] == "iss":
+            self.draw_iss_banner(bw)
+        else:
+            self.draw_banner(banner[1], now)
         self.draw_top(planes, source, last_ok, error, now)
         self.draw_tabs()
         self.draw_toast()
@@ -1528,7 +2247,7 @@ class App:
             pygame.draw.rect(self.screen, (0, 70, 95) if active else PANEL2, r, border_radius=10)
             if active:
                 pygame.draw.rect(self.screen, ACCENT, r, 2, border_radius=10)
-            self.text(v.upper(), "mb", TEXT if active else DIM, r.center, "center")
+            self.text(TAB_LABELS.get(v, v.upper()), "mb", TEXT if active else DIM, r.center, "center")
             self.hit(r, lambda v=v: setattr(self, "view", v))
 
     def draw_banner(self, alerts, now):
@@ -1600,6 +2319,8 @@ class App:
                 self.hit((x - 24, y - 24, 48, 48), lambda p=p: self.select(p))
         if self.move_mode:
             self.hit(rr, None)      # placeholder; real handler needs the tap position
+        if HAVE_SGP4:
+            self.draw_iss_on_map(self.map, rr)
 
         pygame.draw.circle(scr, HOME, (cx, cy), 5)
         pygame.draw.circle(scr, HOME, (cx, cy), 10, 1)
@@ -1815,6 +2536,487 @@ class App:
                 return
         self.selected = t["hex"]
 
+    def log_sample(self, raw_planes, last_ok):
+        """Queue a logbook sample: only for home, with fresh data, and not while tracking or moved."""
+        now = time.time()
+        if now - self.last_log < LOG_EVERY or self.args.demo:
+            return
+        self.last_log = now
+        if self.track or now - last_ok > 30 or haversine_mi(CENTER["lat"], CENTER["lon"], HOME_LAT, HOME_LON) > 0.1:
+            return
+        rows = []
+        for p in raw_planes:
+            if p["ground"]:
+                continue
+            route = self.route_of(p)
+            ok = route and route.get("orig") and route.get("dest") and route_plausible(p, route)
+            o, d = (route["orig"], route["dest"]) if ok else (None, None)
+
+            def far(a):
+                return haversine_mi(HOME_LAT, HOME_LON, a["lat"], a["lon"]) if a and a.get("lat") is not None else None
+            info = self.lookups.aircraft.get(p["hex"]) or {}
+            rows.append({"hex": p["hex"], "reg": p["reg"] or info.get("reg") or "", "callsign": p["callsign"],
+                         "airline": (route or {}).get("airline") if ok else None,
+                         "type": p["type"] or "", "typedesc": info.get("type") or p["desc"] or "",
+                         "category": p["category"], "mil": p["mil"], "dist": p["dist"], "alt": p["alt"],
+                         "orig": o["code"] if o else None, "dest": d["code"] if d else None,
+                         "orig_dist": far(o), "dest_dist": far(d)})
+        if rows:
+            self.logbook.q.put((now, rows))
+
+    def draw_log(self, area):
+        scr = self.screen
+        self.logbook.want_stats.set()
+        st = self.logbook.stats
+        if self.args.demo:
+            self.text("The logbook is off in demo mode", "lb", DIM, area.center, "center")
+            return
+        if not st:
+            self.text("Opening the logbook" + ELL, "lb", DIM, area.center, "center")
+            return
+        x, y = 24, area.y + 12
+        self.text("TODAY", "sb", DIM, (x, y))
+        r = self.text(f"{st['today_count']:,}", "xxl", TEXT, (x - 2, y + 18))
+        self.text("aircraft overhead", "m", DIM, (r.right + 12, r.bottom - 34))
+        bits = [f"{st['today_types']} types", f"{st['today_mil']} military"]
+        if st["busiest_hour"] is not None:
+            bits.append(f"busiest hour {self.fmt_hour(st['busiest_hour'])}")
+        self.text("   ".join(bits), "s", DIM, (x, r.bottom + 2))
+        # 14-day bar chart
+        cy, ch, cw = r.bottom + 34, 96, 576
+        self.text("LAST 14 DAYS", "xs", DIM, (x, cy - 4))
+        days = st["days"]
+        mx = max([c for _, c in days] + [1])
+        bw = cw / len(days)
+        for i, (d, c) in enumerate(days):
+            h = int((ch - 20) * c / mx)
+            bx = x + int(i * bw)
+            today = d == st["today"]
+            pygame.draw.rect(scr, ACCENT if today else (40, 80, 110), (bx + 3, cy + 14 + (ch - 20 - h), int(bw) - 6, h),
+                             border_radius=3)
+            wd = time.strftime("%a", time.strptime(d, "%Y-%m-%d"))[0]
+            self.text(wd, "xs", TEXT if today else DIM, (bx + bw / 2, cy + ch), "center")
+            if c and (today or c == mx):
+                self.text(str(c), "xs", TEXT, (bx + bw / 2, cy + 14 + (ch - 20 - h) - 9), "center")
+        # records
+        ry = cy + ch + 18
+        self.text("RECORDS", "sb", DIM, (x, ry))
+        ry += 28
+
+        def when(t):
+            return "today" if time.strftime("%Y-%m-%d", time.localtime(t)) == st["today"] else \
+                time.strftime("%b %d", time.localtime(t)).replace(" 0", " ")
+        recs = []
+        c = st["closest"]
+        if c:
+            recs.append(("Closest pass", f"{c[0]}  {c[1] or ''}  {c[2]:.1f} mi out, {c[3]:,} ft  ({when(c[4])})"))
+        c = st["far_orig"]
+        if c:
+            recs.append(("Farthest origin", f"{c[0]} from {c[5]}  {c[7]:,.0f} mi away  ({when(c[4])})"))
+        c = st["far_dest"]
+        if c:
+            recs.append(("Farthest destination", f"{c[0]} to {c[6]}  {c[8]:,.0f} mi away  ({when(c[4])})"))
+        if not recs:
+            recs.append(("", "Records appear as planes pass over."))
+        for k, v in recs:
+            self.text(k, "xs", DIM, (x, ry))
+            self.text(v, "sb", TEXT, (x, ry + 15), maxw=590)
+            ry += 42
+        # right column: collection
+        rx, rw = 650, SCREEN_W - 650 - 24
+        pygame.draw.line(scr, PANEL2, (rx - 22, area.y + 10), (rx - 22, area.bottom - 10), 2)
+        y = area.y + 12
+        self.text("TYPES COLLECTED", "sb", DIM, (rx, y))
+        r = self.text(f"{st['types_total']}", "xl", GOLD, (rx, y + 20))
+        since = time.strftime("%b %d, %Y", time.localtime(st["since"])) if st["since"] else "-"
+        self.text(f"{st['total']:,} passes logged since {since}", "xs", DIM, (r.right + 12, r.centery - 8),
+                  maxw=rw - r.w - 12)
+        y = r.bottom + 10
+        self.text("NEWEST", "xs", DIM, (rx, y))
+        y += 18
+        for typ, desc, t in st["newest"]:
+            self.text(typ, "sb", GOLD, (rx, y))
+            self.text(f"{desc or ''}", "s", TEXT, (rx + 64, y + 1), maxw=rw - 150)
+            self.text(when(t), "xs", DIM, (rx + rw, y + 3), "topright")
+            y += 25
+        y += 8
+        self.text("MOST SEEN", "xs", DIM, (rx, y))
+        y += 18
+        for typ, desc, n in st["top_types"]:
+            self.text(typ, "sb", TEXT, (rx, y))
+            self.text(f"{desc or ''}", "s", DIM, (rx + 64, y + 1), maxw=rw - 130)
+            self.text(f"{n:,}", "sb", TEXT, (rx + rw, y), "topright")
+            y += 25
+
+    # ---------------------------------------------------------- ISS
+    def next_pass(self, visible_only=False, min_el=10):
+        now = time.time()
+        for p in self.satellites.passes:
+            if p.get("set", 0) > now and p["max_el"] >= min_el and (p["visible"] or not visible_only):
+                return p
+        return None
+
+    def iss_banner_text(self):
+        if not UI["iss"]:
+            return None
+        p = self.next_pass(min_el=20)
+        if not p:
+            return None
+        now = time.time()
+        vis = "  (visible!)" if p["visible"] else ""
+        if p["rise"] <= now <= p["set"]:
+            cur = self.satellites.iss_now()
+            if cur and cur[3] > 0:
+                return f"ISS OVERHEAD NOW  {cur[3]:.0f}{DEG} high in the {cardinal(cur[4])}{vis}"
+        elif 0 < p["rise"] - now < 600:
+            left = int(p["rise"] - now)
+            return f"ISS rises in {left // 60}:{left % 60:02d} in the {cardinal(p['rise_az'])}, " \
+                   f"max {p['max_el']:.0f}{DEG}{vis}"
+        return None
+
+    def draw_iss_banner(self, width):
+        txt = self.iss_banner_text()
+        if not txt:
+            return
+        r = pygame.Rect(0, self.TOP_H, width, self.BANNER_H)
+        pygame.draw.rect(self.screen, (40, 60, 160), r)
+        self.text(txt + "   tap for the sky", "mb", (255, 255, 255), (r.x + 14, r.centery), "midleft", maxw=r.w - 28)
+        self.hit(r, lambda: setattr(self, "view", "sky"))
+
+    def iss_summary(self):
+        if not HAVE_SGP4:
+            return None
+        if not self.satellites.iss:
+            return "Loading orbit data" + ELL
+        p = self.next_pass(visible_only=True) or self.next_pass()
+        if not p:
+            return "No passes in the next day"
+        day = "Today" if time.localtime(p["rise"]).tm_yday == time.localtime().tm_yday else "Tomorrow"
+        return f"{'Visible' if p['visible'] else 'Next pass'} {day.lower()} {fmt_clock(p['rise'])} " \
+               f"from {cardinal(p['rise_az'])}, max {p['max_el']:.0f}{DEG}"
+
+    def draw_iss_on_map(self, layer, rr):
+        cur = self.satellites.iss_now()
+        if not cur:
+            return
+        x, y = layer.project(cur[0], cur[1])
+        if not rr.collidepoint(x, y):
+            return
+        scr = self.screen
+        pygame.draw.rect(scr, (255, 255, 255), (x - 3, y - 3, 7, 7))
+        pygame.draw.line(scr, (120, 170, 255), (x - 13, y), (x + 13, y), 4)
+        self.text(f"ISS  {cur[2] * 0.621:,.0f} mi up", "xsb", (170, 200, 255), (x + 16, y - 8))
+
+    # ---------------------------------------------------------- night sky
+    SKY_C, SKY_R = (300, 0), 218
+
+    def sky_xy(self, alt, az, cy):
+        r = self.SKY_R * (90 - alt) / 90
+        a = math.radians(az)
+        return self.SKY_C[0] - r * math.sin(a), cy - r * math.cos(a)     # north up, east left (looking up)
+
+    def build_sky_layer(self, cy):
+        t = time.time()
+        R = self.SKY_R
+        surf = pygame.Surface((2 * R + 40, 2 * R + 40), pygame.SRCALPHA)
+        ox, oy = self.SKY_C[0] - R - 20, cy - R - 20
+        sky = self.sky
+        lat, lon = HOME_LAT, HOME_LON
+        lst = gmst_deg(t) + lon
+        la = math.radians(lat)
+
+        def aa(ra, dec):
+            h = math.radians((lst - ra) % 360)
+            de = math.radians(dec)
+            alt = math.asin(math.sin(la) * math.sin(de) + math.cos(la) * math.cos(de) * math.cos(h))
+            az = math.atan2(-math.sin(h) * math.cos(de),
+                            math.cos(la) * math.sin(de) - math.sin(la) * math.cos(de) * math.cos(h))
+            return math.degrees(alt), math.degrees(az) % 360
+
+        def xy(alt, az):
+            x, y = self.sky_xy(alt, az, cy)
+            return x - ox, y - oy
+        for a, b in sky.lines:
+            pa, pb = aa(*a), aa(*b)
+            if pa[0] > -1 and pb[0] > -1:
+                pygame.draw.aaline(surf, (50, 80, 130, 200), xy(*pa), xy(*pb))
+        labels = []
+        for ra, dec, mag, bv, sid in sky.stars:
+            alt, az = aa(ra, dec)
+            if alt < 0:
+                continue
+            x, y = xy(alt, az)
+            col = (175, 195, 255) if bv < 0 else (235, 240, 255) if bv < 0.4 else (255, 245, 215) if bv < 0.9 \
+                else (255, 210, 165)
+            fade = max(90, min(255, int(255 - (mag - 1) * 38)))
+            col = (*col, fade)
+            rad = 3.2 if mag < 0 else 2.6 if mag < 1 else 2.0 if mag < 2 else 1.5 if mag < 3 else 1.0
+            if rad <= 1.0:
+                surf.set_at((int(x), int(y)), col)
+            else:
+                pygame.draw.circle(surf, col, (int(x), int(y)), int(rad + 0.5))
+            if sid in BRIGHT_STAR_NAMES and alt > 5:
+                labels.append((BRIGHT_STAR_NAMES[sid], x + ox, y + oy, mag))
+        for name, ra, dec in sky.names:
+            alt, az = aa(ra, dec)
+            if alt > 12:
+                x, y = xy(alt, az)
+                surf.blit(self.f["xs"].render(name.upper(), True, (48, 66, 100)),
+                          (x - self.f["xs"].size(name.upper())[0] / 2, y))
+        self.sky_layer = (t, surf, (ox, oy), labels)
+
+    def draw_sky(self, area, planes):
+        scr = self.screen
+        now = time.time()
+        cy = area.y + area.h // 2
+        cx, R = self.SKY_C[0], self.SKY_R
+        sra, sdec, _ = sun_pos(now)
+        sun_alt, sun_az = altaz(sra, sdec, now, HOME_LAT, HOME_LON)
+        bg = (25, 45, 80) if sun_alt > 0 else (18, 28, 58) if sun_alt > -6 else (10, 16, 36) if sun_alt > -12 \
+            else (5, 8, 22) if sun_alt > -18 else (2, 3, 10)
+        scr.fill((0, 0, 0), area)
+        pygame.draw.circle(scr, bg, (cx, cy), R)
+        for a in (30, 60):
+            pygame.draw.circle(scr, (30, 40, 60), (cx, cy), int(R * (90 - a) / 90), 1)
+        if not self.sky.ready:
+            self.text("Downloading star catalog" + ELL, "m", DIM, (cx, cy), "center")
+        else:
+            if not self.sky_layer or now - self.sky_layer[0] > 60:
+                self.build_sky_layer(cy)
+            _, surf, (ox, oy), labels = self.sky_layer
+            scr.blit(surf, (ox, oy))
+            for name, x, y, mag in labels:
+                self.text(name, "xs", (150, 165, 190), (x + 6, y - 6))
+        pygame.draw.circle(scr, (70, 90, 120), (cx, cy), R, 2)
+        for lbl, az in (("N", 0), ("E", 90), ("S", 180), ("W", 270)):
+            x, y = self.sky_xy(-5.5, az, cy)
+            self.text(lbl, "sb", ACCENT, (x, y), "center")
+        # sun & moon
+        if sun_alt > 0:
+            x, y = self.sky_xy(sun_alt, sun_az, cy)
+            pygame.draw.circle(scr, (255, 220, 90), (int(x), int(y)), 12)
+        mra, mdec, _ = moon_pos(now)
+        m_alt, m_az = altaz(mra, mdec, now, HOME_LAT, HOME_LON)
+        ph, illum, mname = moon_phase(now)
+        if m_alt > 0:
+            x, y = self.sky_xy(m_alt, m_az, cy)
+            draw_moon(scr, (int(x), int(y)), 11, ph)
+            self.text("Moon", "xs", (200, 200, 210), (x + 14, y - 6))
+        # satellites (positions refreshed every 2 s)
+        sat_list = []
+        if HAVE_SGP4 and self.satellites.sats:
+            if now - self.sky_sats[0] > 2:
+                obs = observer_ecef(HOME_LAT, HOME_LON)
+                pts = []
+                for name, sat, norad in self.satellites.sats:
+                    st = sat_state(sat, now)
+                    if not st:
+                        continue
+                    el, az, rng = look(st[0], HOME_LAT, HOME_LON, obs)
+                    if el > 0:
+                        pts.append((name, norad, el, az, sunlit(st[1], now)))
+                self.sky_sats = (now, pts)
+            sat_list = self.sky_sats[1]
+            for name, norad, el, az, lit in sat_list:
+                x, y = self.sky_xy(el, az, cy)
+                if norad == 25544:
+                    pygame.draw.circle(scr, GOLD, (int(x), int(y)), 5)
+                    self.text("ISS", "xsb", GOLD, (x + 8, y - 8))
+                else:
+                    pygame.draw.circle(scr, (220, 230, 255) if lit else (80, 90, 110), (int(x), int(y)), 2)
+        # aircraft seen from home: elevation from altitude and distance
+        n_planes = 0
+        for p in planes:
+            if p["ground"] or not p["alt"]:
+                continue
+            d_m = haversine_mi(HOME_LAT, HOME_LON, p["lat"], p["lon"]) * M_PER_MI
+            el = math.degrees(math.atan2(p["alt"] * 0.3048 - d_m * d_m / (2 * 6.371e6), max(d_m, 1)))
+            if el <= 0:
+                continue
+            n_planes += 1
+            az = bearing_deg(HOME_LAT, HOME_LON, p["lat"], p["lon"])
+            x, y = self.sky_xy(el, az, cy)
+            pygame.draw.circle(scr, (255, 90, 90), (int(x), int(y)), 3)
+            if int(now * 2) % 2:
+                pygame.draw.circle(scr, (255, 255, 255), (int(x), int(y)), 1)
+            self.text(label_of(p), "xs", (255, 150, 150), (x + 6, y + 2))
+
+        # right panel
+        rx, rw = 600, SCREEN_W - 600 - 24
+        y = area.y + 14
+        self.text("NIGHT SKY", "sb", DIM, (rx, y))
+        self.text("looking straight up, north at the top", "xs", DIM, (rx + 120, y + 3))
+        y += 34
+        state = "Daytime" if sun_alt > 0 else "Twilight" if sun_alt > -12 else "Astronomical twilight" \
+            if sun_alt > -18 else "Full dark"
+        self.text(state, "lb", TEXT, (rx, y))
+        self.text(f"Sun {abs(sun_alt):.0f}{DEG} {'above' if sun_alt > 0 else 'below'} the horizon", "s", DIM,
+                  (rx, y + 36))
+        y += 70
+        draw_moon(scr, (rx + 22, y + 22), 20, ph)
+        self.text(f"{mname}, {illum * 100:.0f}% lit", "sb", TEXT, (rx + 54, y + 2), maxw=rw - 54)
+        self.text(f"{m_alt:.0f}{DEG} up in the {cardinal(m_az)}" if m_alt > 0 else "Below the horizon", "s", DIM,
+                  (rx + 54, y + 24))
+        y += 62
+        self.text("ISS", "xsb", DIM, (rx, y))
+        iss_up = next((x for x in sat_list if x[1] == 25544), None)
+        self.text(f"Overhead now: {iss_up[2]:.0f}{DEG} up in the {cardinal(iss_up[3])}" if iss_up
+                  else (self.iss_summary() or "Install python3-sgp4 for satellites"), "s",
+                  GOLD if iss_up else TEXT, (rx, y + 18), maxw=rw)
+        y += 52
+        lit_n = sum(1 for x in sat_list if x[4])
+        self.text("UP RIGHT NOW", "xsb", DIM, (rx, y))
+        self.text(f"{len(sat_list)} satellite{'s' if len(sat_list) != 1 else ''} above the horizon "
+                  f"({lit_n} sunlit, white)", "s", TEXT, (rx, y + 18),
+                  maxw=rw)
+        self.text(f"{n_planes} aircraft above the horizon (red)", "s", TEXT, (rx, y + 40), maxw=rw)
+        if self.sky_layer:
+            named = sorted(self.sky_layer[3], key=lambda s_: s_[3])[:5]
+            if named:
+                self.text("Bright stars up: " + ", ".join(n for n, *_ in named), "s", TEXT, (rx, y + 62), maxw=rw)
+        self.text("Stars: d3-celestial (BSD)   Orbits: CelesTrak / AMSAT", "xs", (80, 90, 110),
+                  (rx, area.bottom - 22))
+
+    def wrap(self, text, font, width):
+        f = self.f[font]
+        out = []
+        for para in text.replace("\r", "").split("\n"):
+            words, line = para.split(), ""
+            for w in words:
+                t = (line + " " + w).strip()
+                if f.size(t)[0] <= width:
+                    line = t
+                else:
+                    if line:
+                        out.append(line)
+                    line = w
+            out.append(line)
+        return out
+
+    def draw_wx_banner(self, a, width, now):
+        warn = "Warning" in a["event"]
+        r = pygame.Rect(0, self.TOP_H, width, self.BANNER_H)
+        flash = warn and int(now * 2) % 2 == 0
+        pygame.draw.rect(self.screen, (EMERG if flash else (130, 10, 10)) if warn else (230, 120, 0), r)
+        until = f" until {fmt_clock(a['expires'])}" if a.get("expires") else ""
+        self.text(f"!! {a['event'].upper()}{until}   tap for details", "mb", (255, 255, 255),
+                  (r.x + 14, r.centery), "midleft", maxw=r.w - 28)
+        self.hit(r, lambda: setattr(self, "wx_open", a["id"]))
+
+    def draw_wx_alert(self, area):
+        a = next((x for x in self.wx.alerts if x["id"] == self.wx_open), None)
+        if not a:
+            self.wx_open = None
+            return
+        scr = self.screen
+        self.hit(area, lambda: None)    # swallow taps behind the panel (registered first so buttons win)
+        warn = "Warning" in a["event"]
+        self.text(a["event"].upper(), "lb", EMERG if warn else MIL, (24, area.y + 12))
+        self.text(a["headline"], "s", TEXT, (24, area.y + 50), maxw=SCREEN_W - 48)
+        lines = self.wrap(a["desc"] + ("\n\n" + a["instr"] if a["instr"] else ""), "s", SCREEN_W - 48)
+        y = area.y + 82
+        for ln in lines:
+            if y > area.bottom - 80:
+                self.text(ELL, "s", DIM, (24, y))
+                break
+            self.text(ln, "s", DIM if not ln.isupper() else TEXT, (24, y))
+            y += 22
+        by = area.bottom - 62
+        for label, fn, bg in (("DISMISS BANNER", lambda: (self.wx_dismissed.add(a["id"]), setattr(self, "wx_open", None)),
+                               PANEL2), ("BACK", lambda: setattr(self, "wx_open", None), (0, 90, 120))):
+            r = pygame.Rect(24 if label == "BACK" else SCREEN_W - 324, by, 300, 52)
+            pygame.draw.rect(scr, bg, r, border_radius=10)
+            self.text(label, "mb", TEXT, r.center, "center")
+            self.hit(r, fn)
+
+    def draw_quiet(self, area):
+        """Idle screen: big clock, NWS forecast, moon, sun, ISS and airport delays."""
+        scr = self.screen
+        self.hit(area, lambda: setattr(self, "quiet_suppress", time.time() + 300))
+        now = time.time()
+        x = 32
+        hm = time.strftime("%I:%M", time.localtime(now)).lstrip("0")
+        r = self.text(hm, "huge", TEXT, (x - 6, area.y + 4))
+        self.text(time.strftime("%p"), "xl", DIM, (r.right + 10, r.bottom - 66))
+        self.text(time.strftime("%A, %B %d").replace(" 0", " "), "lb", DIM, (x, r.bottom - 6))
+        y = r.bottom + 40
+        wx = self.wx
+        if wx.now:
+            self.text(f"{wx.now['temp']}{DEG}{wx.now['unit']}", "xl", TEXT, (x, y))
+            self.text(wx.now["short"], "m", TEXT, (x + 130, y + 4), maxw=440)
+            self.text(f"Wind {wx.now['wind']}", "s", DIM, (x + 130, y + 30), maxw=440)
+            y += 66
+            cw = 140
+            for i, f in enumerate(wx.forecast[:4]):
+                cx_ = x + i * (cw + 8)
+                card = pygame.Rect(cx_, y, cw, 112)
+                pygame.draw.rect(scr, PANEL, card, border_radius=10)
+                self.text(f["name"], "xsb", DIM, (cx_ + 10, y + 8), maxw=cw - 16)
+                self.text(f"{f['temp']}{DEG}", "lb", (255, 210, 140) if f["day"] else (160, 190, 255),
+                          (cx_ + 10, y + 26))
+                for j, ln in enumerate(self.wrap(f["short"], "xs", cw - 18)[:2]):
+                    self.text(ln, "xs", TEXT, (cx_ + 10, y + 62 + j * 17))
+                if f["pop"]:
+                    self.text(f"{f['pop']}% rain", "xs", ACCENT, (cx_ + cw - 8, y + 34), "topright")
+        else:
+            self.text("Loading the forecast" + ELL, "m", DIM, (x, y))
+
+        rx, rw = 650, SCREEN_W - 650 - 24
+        pygame.draw.line(scr, PANEL2, (rx - 22, area.y + 14), (rx - 22, area.bottom - 14), 2)
+        ph, illum, name = moon_phase(now)
+        draw_moon(scr, (rx + 52, area.y + 66), 46, ph)
+        self.text(name, "mb", TEXT, (rx + 116, area.y + 36))
+        self.text(f"{illum * 100:.0f}% lit", "s", DIM, (rx + 116, area.y + 66))
+        rise, sett = sun_events(HOME_LAT, HOME_LON, now)
+        sun_txt = (f"Sunrise {fmt_clock(rise)}" if rise else "") + (f"   Sunset {fmt_clock(sett)}" if sett else "")
+        self.text(sun_txt, "s", DIM, (rx, area.y + 126))
+        y = area.y + 160
+        iss = self.iss_summary()
+        if iss:
+            self.text("ISS", "xsb", DIM, (rx, y))
+            for i, ln in enumerate(self.wrap(iss, "s", rw)[:2]):
+                self.text(ln, "s", TEXT, (rx, y + 18 + i * 21))
+            y += 66
+        adv = [a for a in wx.alerts][:2]
+        if adv:
+            self.text("WEATHER ALERTS", "xsb", DIM, (rx, y))
+            y += 18
+            for a in adv:
+                col = EMERG if "Warning" in a["event"] else (MIL if "Watch" in a["event"] else (230, 200, 90))
+                rr_ = self.text(a["event"], "sb", col, (rx, y), maxw=rw)
+                self.hit(rr_.inflate(10, 8), lambda i=a["id"]: setattr(self, "wx_open", i))
+                y += 24
+            y += 8
+        delays = [(k, v) for k, v in wx.faa.items()][:4]
+        if delays:
+            self.text("AIRPORT DELAYS", "xsb", DIM, (rx, y))
+            y += 18
+            for k, v in delays:
+                self.text(k, "sb", (255, 190, 110), (rx, y))
+                self.text(v[0], "s", (255, 190, 110), (rx + 52, y + 1), maxw=rw - 52)
+                y += 22
+        self.text(f"No aircraft within {RANGE_MI} mi. Tap for the radar", "xs", (90, 100, 115),
+                  (SCREEN_W // 2, area.bottom - 6), "midbottom")
+
+    def draw_progress(self, prog, x, y, w):
+        """Progress bar origin -> destination with miles to go and ETA. Returns the next y."""
+        frac, left, eta = prog
+        scr = self.screen
+        bar = pygame.Rect(x, y + 6, w, 8)
+        pygame.draw.rect(scr, PANEL2, bar, border_radius=4)
+        fill = bar.copy()
+        fill.w = max(8, int(w * frac))
+        pygame.draw.rect(scr, ACCENT, fill, border_radius=4)
+        px, py = bar.x + int(w * frac), bar.centery
+        poly = [(px + qy * -1.1, py + qx * 1.1) for qx, qy in PLANE_SHAPE]   # nose pointing right
+        pygame.draw.polygon(scr, (255, 255, 255), poly)
+        pygame.draw.polygon(scr, BG, poly, 1)
+        line = f"{frac * 100:.0f}% flown   {left:,.0f} mi to go"
+        if eta:
+            line += f"   ETA {fmt_clock(eta)} ({fmt_duration(eta - time.time())})"
+        self.text(line, "s", DIM, (x, y + 24), maxw=w)
+        return y + 52
+
     def draw_track_banner(self, planes, width):
         t = self.track
         r = pygame.Rect(0, self.TOP_H, width, self.BANNER_H)
@@ -1822,9 +3024,15 @@ class App:
         p = next((q for q in planes if q["hex"] == t["hex"]), None)
         bits = [f"{STAR} {t['label']}"]
         if p:
-            bits += [p["callsign"] if p["callsign"] != t["label"] else "", p["type"] or "", fmt_alt(p)]
-            d = haversine_mi(HOME_LAT, HOME_LON, p["lat"], p["lon"])
-            bits.append(f"{d:,.0f} mi away")
+            bits.append(p["callsign"] if p["callsign"] != t["label"] else "")
+            prog = route_progress(p, self.route_of(p))
+            if prog:
+                codes = self.route_codes(p)
+                bits.append(f"{codes}  {prog[0] * 100:.0f}%" + (f"  ETA {fmt_clock(prog[2])}" if prog[2] else ""))
+            else:
+                d = haversine_mi(HOME_LAT, HOME_LON, p["lat"], p["lon"])
+                bits.append(f"{d:,.0f} mi away")
+            bits += [fmt_alt(p), p["type"] or ""]
         else:
             bits.append("waiting for position" + ELL)
         stop = pygame.Rect(r.right - 120, r.y + 5, 110, r.h - 10)
@@ -2196,6 +3404,87 @@ class App:
 
     def draw_system(self, area):
         scr = self.screen
+        pages = [("display", "DISPLAY"), ("filters", "FILTERS"), ("system", "WIFI & POWER")]
+        for i, (key, label) in enumerate(pages):
+            r = pygame.Rect(24 + i * 250, area.y + 8, 238, 40)
+            on = self.sys_page == key
+            pygame.draw.rect(scr, (0, 70, 95) if on else PANEL, r, border_radius=10)
+            pygame.draw.rect(scr, ACCENT if on else GRID, r, 2 if on else 1, border_radius=10)
+            self.text(label, "sb", TEXT if on else DIM, r.center, "center")
+            self.hit(r, lambda k=key: setattr(self, "sys_page", k))
+        body = pygame.Rect(area.x, area.y + 56, area.w, area.h - 56)
+        {"display": self.draw_settings_display, "filters": self.draw_settings_filters,
+         "system": self.draw_settings_system}[self.sys_page](body)
+
+    @staticmethod
+    def fmt_hour(h):
+        return f"{(h % 12) or 12} {'AM' if h < 12 else 'PM'}"
+
+    def draw_settings_display(self, area):
+        x, y = 24, area.y + 10
+        self.text("SCREEN", "sb", DIM, (x, y))
+        y += 34
+        for key, label in (("sweep", "Radar sweep"),
+                           ("quiet", "Clock & forecast screen when the sky is empty"),
+                           ("iss", "ISS pass countdown banner"),
+                           ("wx_wake", "Severe weather warnings wake it from sleep")):
+            self.checkbox(x, y, label, UI[key], lambda k=key: self.toggle(UI, k), font="m", maxw=560)
+            y += 46
+        rx, rw = 650, SCREEN_W - 650 - 24
+        y = area.y + 10
+        self.text("SLEEP", "sb", DIM, (rx, y))
+        y += 32
+        mins = UI["sleep_min"]
+        sl = pygame.Rect(rx, y, rw // 2 - 6, 50)
+        self.value_button(sl, "AUTO-SLEEP", f"after {mins} min idle" if mins else "Off", self.cycle_sleep, bool(mins))
+        sn = pygame.Rect(sl.right + 12, y, rw - sl.w - 12, 50)
+        pygame.draw.rect(self.screen, (30, 40, 90), sn, border_radius=8)
+        self.text("SLEEP NOW", "mb", (190, 200, 255), sn.center, "center")
+        self.hit(sn, lambda: self.go_to_sleep())
+        y += 70
+        self.checkbox(rx, y, "Sleep on a schedule", UI["sched"], lambda: self.toggle(UI, "sched"))
+        y += 42
+        on = UI["sched"]
+        hours = list(range(24))
+        a = pygame.Rect(rx, y, rw // 2 - 6, 50)
+        self.value_button(a, "SLEEP AT", self.fmt_hour(UI["sched_start"]),
+                          lambda: self.cycle(UI, "sched_start", hours), on)
+        b = pygame.Rect(a.right + 12, y, rw - a.w - 12, 50)
+        self.value_button(b, "WAKE AT", self.fmt_hour(UI["sched_end"]), lambda: self.cycle(UI, "sched_end", hours), on)
+        y += 60
+        for i, ln in enumerate(self.wrap("Tap a time to step it forward an hour. A touch during the schedule "
+                                         "wakes it; it goes back to sleep after 2 idle minutes.", "xs", rw)):
+            self.text(ln, "xs", DIM, (rx, y + i * 17))
+
+    def draw_settings_filters(self, area):
+        x, y = 24, area.y + 10
+        self.text("SHOW THESE AIRCRAFT", "sb", DIM, (x, y))
+        y += 34
+        for key, label, _ in CAT_GROUPS:
+            self.checkbox(x, y, label, FILT[key], lambda k=key: self.toggle(FILT, k), font="m")
+            y += 46
+        self.checkbox(x, y + 6, "Hide planes with no known route", FILT["no_route"],
+                      lambda: self.toggle(FILT, "no_route"), font="m")
+        rx, rw = 650, SCREEN_W - 650 - 24
+        y = area.y + 10
+        self.text("ALTITUDE", "sb", DIM, (rx, y))
+        y += 32
+        a = pygame.Rect(rx, y, rw // 2 - 6, 50)
+        self.value_button(a, "LOWEST", f"{FILT['min_alt']:,} ft" if FILT["min_alt"] else "Ground",
+                          lambda: self.cycle(FILT, "min_alt", MIN_ALT_STEPS))
+        b = pygame.Rect(a.right + 12, y, rw - a.w - 12, 50)
+        self.value_button(b, "HIGHEST", f"{FILT['max_alt']:,} ft", lambda: self.cycle(FILT, "max_alt", MAX_ALT_STEPS))
+        y += 74
+        for para in ("Emergencies, followed aircraft and the plane you're tracking always show, whatever the "
+                     "filters.", "Categories come from each plane's own ADS-B broadcast. Some small planes don't "
+                     "send one and land in Other / unknown."):
+            for ln in self.wrap(para, "s", rw):
+                self.text(ln, "s", DIM, (rx, y))
+                y += 23
+            y += 14
+
+    def draw_settings_system(self, area):
+        scr = self.screen
         sy = self.sys
         lx, lw = 24, 600
         self.text("WIFI", "sb", DIM, (lx, area.y + 12))
@@ -2205,10 +3494,10 @@ class App:
         self.text("SCAN", "sb", ACCENT if not sy["busy"] else (60, 70, 85), sc.center, "center")
         if not sy["busy"]:
             self.hit(sc, self.wifi_scan)
-        y = area.y + 48
-        rows = list(sy["networks"][:6]) + [None]
+        y = area.y + 46
+        rows = list(sy["networks"][:5]) + [None]
         for net in rows:
-            r = pygame.Rect(lx, y, lw, 50)
+            r = pygame.Rect(lx, y, lw, 48)
             pygame.draw.rect(scr, (0, 55, 75) if net and net["inuse"] else PANEL2, r, border_radius=8)
             if net:
                 self.text(net["ssid"], "mb", TEXT, (r.x + 14, r.centery), "midleft", maxw=lw - 200)
@@ -2223,55 +3512,31 @@ class App:
                 self.text("Other network (hidden SSID)" + ELL, "m", DIM, (r.x + 14, r.centery), "midleft")
             if not sy["busy"]:
                 self.hit(r, lambda n=net: self.wifi_pick(n))
-            y += 56
-        self.text(sy["msg"], "s", GOOD if sy["msg"].startswith("Connected") else DIM, (lx, area.bottom - 26),
+            y += 53
+        self.text(sy["msg"], "s", GOOD if sy["msg"].startswith("Connected") else DIM, (lx, area.bottom - 24),
                   maxw=lw)
 
         rx, rw = 650, SCREEN_W - 650 - 24
         self.text("DEVICE", "sb", DIM, (rx, area.y + 12))
         info = device_info()
-        yy = area.y + 44
+        yy = area.y + 42
         for i, (k, v) in enumerate(info):
             cx_ = rx + (i % 2) * (rw // 2)
             cy_ = yy + (i // 2) * 44
             self.text(k, "xs", DIM, (cx_, cy_))
             self.text(v, "sb", TEXT, (cx_, cy_ + 16), maxw=rw // 2 - 8)
-        yy += ((len(info) + 1) // 2) * 44
-
-        # display options
-        self.text("DISPLAY", "sb", DIM, (rx, yy + 6))
-        cb = pygame.Rect(rx, yy + 36, 26, 26)
-        on = UI["sweep"]
-        pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, cb, border_radius=5)
-        pygame.draw.rect(scr, ACCENT if on else GRID, cb, 2, border_radius=5)
-        if on:
-            pygame.draw.lines(scr, (255, 255, 255), False,
-                              [(cb.x + 5, cb.y + 13), (cb.x + 11, cb.y + 19), (cb.x + 21, cb.y + 7)], 3)
-        lr = self.text("Radar sweep", "mb", TEXT if on else DIM, (cb.right + 10, cb.centery + 1), "midleft")
-        self.hit(pygame.Rect(rx - 6, cb.y - 8, lr.right - rx + 16, cb.h + 16), self.toggle_sweep)
-        sl = pygame.Rect(rx, cb.bottom + 14, rw // 2 - 6, 46)
-        mins = UI["sleep_min"]
-        pygame.draw.rect(scr, PANEL2, sl, border_radius=8)
-        pygame.draw.rect(scr, ACCENT if mins else GRID, sl, 1, border_radius=8)
-        self.text("AUTO-SLEEP", "xs", DIM, (sl.x + 10, sl.y + 5))
-        self.text(f"after {mins} min idle" if mins else "Off", "sb", TEXT if mins else DIM, (sl.x + 10, sl.y + 22))
-        self.hit(sl, self.cycle_sleep)
-        sn = pygame.Rect(sl.right + 12, sl.y, rw - sl.w - 12, 46)
-        pygame.draw.rect(scr, (30, 40, 90), sn, border_radius=8)
-        self.text("SLEEP NOW", "mb", (190, 200, 255), sn.center, "center")
-        self.hit(sn, self.go_to_sleep)
         c = sy["confirm"] if sy["confirm"] and time.time() - sy["confirm"][1] < 4 else None
         btns = [("restart", "RESTART APP", PANEL2, ACCENT), ("reboot", "REBOOT", PANEL2, MIL),
                 ("poweroff", "SHUT DOWN", (90, 20, 20), (255, 150, 150))]
-        by = area.bottom - 3 * 62 + 4
+        by = area.bottom - 3 * 60 + 4
         for action, label, bg, fg in btns:
-            r = pygame.Rect(rx, by, rw, 54)
+            r = pygame.Rect(rx, by, rw, 52)
             armed = c and c[0] == action
             pygame.draw.rect(scr, EMERG if armed else bg, r, border_radius=10)
             self.text("TAP AGAIN TO CONFIRM" if armed else label, "mb", (255, 255, 255) if armed else fg,
                       r.center, "center")
             self.hit(r, lambda a=action: self.power(a))
-            by += 62
+            by += 60
 
     # ---------------------------------------------------------- on-screen keyboard
     KB_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
@@ -2416,6 +3681,14 @@ class App:
             y += 52
             self.text(f"{o['city']}  {ARROW}  {d['city']}", "m", TEXT, (x, y), maxw=580)
             y += 34
+            prog = route_progress(p, route)
+            if prog:
+                y = self.draw_progress(prog, x, y + 4, 570)
+            for code in (d["code"], o["code"]):
+                st = self.wx.faa.get(code)
+                if st and y < area.bottom - 190:
+                    self.text(f"{code}: {st[0]}", "s", (255, 190, 110), (x, y - 4), maxw=570)
+                    y += 22
         else:
             pending = p["callsign"] and p["callsign"] not in self.lookups.routes and not self.args.demo
             self.text("Looking up route" + ELL if pending else "Route unknown", "lb", DIM, (x, y))
@@ -2510,7 +3783,7 @@ class App:
                     if self.asleep:
                         self.wake()
                         continue
-                    if e.unicode and e.unicode in "12345":
+                    if e.unicode and e.unicode in "1234567"[:len(VIEWS)]:
                         self.view = VIEWS[int(e.unicode) - 1]
                     if e.key in (pygame.K_RIGHT, pygame.K_LEFT):
                         step = 1 if e.key == pygame.K_RIGHT else -1
@@ -2529,14 +3802,33 @@ class App:
                 tx, ty = self.taps.get()
                 self.tap((int(tx * SCREEN_W), int(ty * SCREEN_H)))
 
+            now_ = time.time()
+            in_window = UI["sched"] and self.in_sleep_window(now_)
+            if not self.asleep:
+                self.wx.wake_request = False          # only warnings issued while asleep wake it
+            if self.asleep and UI["wx_wake"] and self.wx.wake_request:
+                self.wx.wake_request = False
+                self.wake()
+                self.view = "radar"
             if self.asleep:
+                if self.sched_slept and not in_window:
+                    self.wake()                       # schedule over: good morning
                 clock.tick(5)
                 continue
-            if UI["sleep_min"] and time.time() - self.last_touch > UI["sleep_min"] * 60:
+            if in_window and now_ - self.last_touch > 120:
+                self.go_to_sleep(scheduled=True)
+                continue
+            if UI["sleep_min"] and now_ - self.last_touch > UI["sleep_min"] * 60:
                 self.go_to_sleep()
                 continue
 
             planes, trails, source, last_ok, error = self.store.snapshot()
+            self.log_sample(planes, last_ok)
+            while not self.logbook.events.empty():
+                new = self.logbook.events.get()
+                self.show_toast("New type spotted: " + ", ".join(
+                    f"{r['typedesc'] or r['type']} ({r['type']})" for r in new[:2]), 8)
+            planes = self.apply_filters(planes)
             self.update_tracking(planes)
             sel, _ = self.detail_target(planes)
             for i, p in enumerate(planes[:12]):

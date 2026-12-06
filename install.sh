@@ -9,7 +9,7 @@ HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 
 echo ">> Installing packages"
 sudo apt-get update
-sudo apt-get install -y python3-pygame python3-requests python3-evdev fonts-dejavu-core
+sudo apt-get install -y python3-pygame python3-requests python3-evdev python3-sgp4 fonts-dejavu-core
 
 echo ">> Giving $USER_NAME access to the screen and touchscreen"
 sudo usermod -aG video,render,input "$USER_NAME"
