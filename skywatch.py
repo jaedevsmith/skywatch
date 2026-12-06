@@ -47,7 +47,16 @@ HOME_LON = -88.0431           # (defaults to downtown Mobile, AL)
 HOME_NAME = "Home"
 
 RANGE_MI = 25                 # starting range; change it on screen with the - / + buttons
-RANGE_STEPS = [10, 15, 25, 30, 40, 50, 75, 100]
+RANGE_STEPS = [10, 15, 25, 30, 40, 50, 75, 100, 150, 200, 285]   # 285 mi = the feeds' 250 nm limit
+WIDE_MI = 100                 # past this range: airliners and important planes only, drawn small, no labels
+WIDE_FPS = 8                  # frame-rate cap at wide range (keeps a Pi 3 responsive with hundreds of planes)
+LOG_MAX_MI = 100              # the logbook only records planes within this distance of home
+BIG_CATEGORIES = {"A3", "A4", "A5"}   # ADS-B emitter category: large, B757-class, heavy
+BIG_TYPE_PREFIXES = ("A19", "A20", "A21", "A22", "A30", "A31", "A32", "A33", "A34", "A35", "A38", "BCS",
+                     "B37", "B38", "B39", "B3X", "B70", "B71", "B72", "B73", "B74", "B75", "B76", "B77", "B78",
+                     "E17", "E19", "E29", "E75", "CRJ", "DH8D", "AT7", "AT4", "MD8", "MD9", "MD11", "DC10")
+BIG_TYPES = {"C17", "C5", "C5M", "KC10", "KC46", "K35R", "K35E", "B52", "E3TF", "E3CF", "E6", "P8", "C130",
+             "C30J", "A400", "IL76", "A124", "C2", "R135", "E8", "VC25"}   # exact codes (C17 != C172)
 
 # One-tap presets on the location screen (Home is always first). Add your own: (name, lat, lon)
 PLACES = [
@@ -157,7 +166,7 @@ RADAR_LOOP_MINUTES = list(range(45, 0, -5))   # past frames for the animated loo
 RADAR_LOOP_FRAME_S, RADAR_LOOP_HOLD_S = 0.45, 1.8
 WX_SAT_URL = ("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GOES-East_ABI_GeoColor/default/default/"
               "GoogleMapsCompatible_Level7/{z}/{y}/{x}.png")
-REPLAY_STEP_S, REPLAY_KEEP_MIN = 20, 150   # aircraft position history for the loop replay
+REPLAY_STEP_S, REPLAY_KEEP_MIN = 20, 50    # aircraft position history for the loop replay (radar loop = 45 min)
 REPLAY_KEYS = ("hex", "lat", "lon", "track", "alt", "rate", "ground", "emerg", "mil", "callsign", "reg")
 SAT_LOOP_FRAMES, SAT_LOOP_STEP_MIN = 10, 10   # GOES frames in the loop, minutes apart (GIBS has one every 10)
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
@@ -251,6 +260,16 @@ def fmt_alt(p, short=False):
 
 def fmt_speed(p):
     return f"{p['gs'] * KT_TO_MPH:.0f} mph" if p["gs"] is not None else "?"
+
+
+def is_big(p):
+    """Airliner-sized (or a big military type), going by emitter category or type code."""
+    t = (p.get("type") or "").upper()
+    return p.get("category") in BIG_CATEGORIES or t in BIG_TYPES or bool(t and t.startswith(BIG_TYPE_PREFIXES))
+
+
+def wide_view():
+    return RANGE_MI > WIDE_MI
 
 
 def label_of(p):
@@ -491,7 +510,10 @@ class Store:
                 self.last_seen.pop(h, None)
             self.planes = new
             if not self.history or now - self.history[-1][0] >= REPLAY_STEP_S:
-                self.history.append((now, {h: {k: p[k] for k in REPLAY_KEYS} for h, p in new.items()}))
+                wide = wide_view()
+                self.history.append((now, {h: tuple(p[k] for k in REPLAY_KEYS) for h, p in new.items()
+                                           if not wide or is_big(p) or p["emerg"] or p["mil"]
+                                           or is_followed_raw(p.get("reg"), h)}))
                 while self.history and now - self.history[0][0] > REPLAY_KEEP_MIN * 60:
                     self.history.popleft()
             self.source = source
@@ -511,13 +533,13 @@ class Store:
             return None
         clat, clon, rng = CENTER["lat"], CENTER["lon"], RANGE_MI
         planes, trails = [], {}
-        for h, p in snap.items():
+        for h, tup in snap.items():
+            p = dict(zip(REPLAY_KEYS, tup))
             d = haversine_mi(clat, clon, p["lat"], p["lon"])
             if d <= rng:
-                q = dict(p)
-                q["dist"] = d
-                planes.append(q)
-                trails[h] = [(s_[h]["lat"], s_[h]["lon"]) for tt, s_ in hist[:i + 1]
+                p["dist"] = d
+                planes.append(p)
+                trails[h] = [(s_[h][1], s_[h][2]) for tt, s_ in hist[:i + 1]
                              if at - tt <= trail_s and h in s_]
         planes.sort(key=lambda p: p["dist"])
         return planes, trails
@@ -555,7 +577,7 @@ class Feed(threading.Thread):
             wait_awake()
             t0 = time.time()
             FEED_WAKE.clear()
-            nm = math.ceil(RANGE_MI * NM_PER_MI) + 2
+            nm = min(250, math.ceil(RANGE_MI * NM_PER_MI) + 2)
             for name, url in SOURCES:
                 try:
                     r = self.session.get(url.format(lat=CENTER["lat"], lon=CENTER["lon"], nm=nm), timeout=10)
@@ -2161,12 +2183,19 @@ class App:
                 return key
         return "other"
 
+    def important(self, p):
+        return (p["emerg"] or p["mil"] or self.followed(p) or p["hex"] == self.selected
+                or (self.track and p["hex"] == self.track["hex"]))
+
     def apply_filters(self, planes):
         out = []
+        wide = wide_view()
         for p in planes:
             if p["emerg"] or self.followed(p) or (self.track and p["hex"] == self.track["hex"]):
                 out.append(p)
                 continue
+            if wide and not (is_big(p) or self.important(p)):
+                continue                   # regional view: no small fry
             if not FILT[self.plane_group(p)]:
                 continue
             if not p["ground"] and p["alt"] is not None and not (FILT["min_alt"] <= p["alt"] <= FILT["max_alt"]):
@@ -2733,8 +2762,19 @@ class App:
             r = self.store.replay(self.loop_t)
             if r:
                 shown, trails_shown = r
+        wide = wide_view()
         for p in reversed(shown):             # closest drawn last = on top
             col = alt_color(p)
+            imp = self.important(p)
+            if wide and not imp:             # regional view: small arrow, no trail or labels
+                x, y = self.map.project(p["lat"], p["lon"])
+                th = math.radians(p["track"] or 0)
+                c, s = math.cos(th), math.sin(th)
+                pygame.draw.polygon(scr, col, [(x + 6 * s, y - 6 * c), (x - 4 * c - 4 * s, y - 4 * s + 4 * c),
+                                               (x + 4 * c - 4 * s, y + 4 * s + 4 * c)])
+                if not self.move_mode:
+                    self.hit((x - 14, y - 14, 28, 28), lambda p=p: self.select(p))
+                continue
             tr = trails_shown.get(p["hex"], [])
             if len(tr) > 1:
                 pts = [self.map.project(la, lo) for la, lo in tr]
@@ -2987,7 +3027,7 @@ class App:
             return
         rows = []
         for p in raw_planes:
-            if p["ground"]:
+            if p["ground"] or p["dist"] > LOG_MAX_MI:
                 continue
             route = self.route_of(p)
             ok = route and route.get("orig") and route.get("dest") and route_plausible(p, route)
@@ -4443,7 +4483,8 @@ class App:
 
             self.draw(planes, trails, source, last_ok, error)
             self.present()
-            clock.tick(RADAR_FPS if self.view == "radar" and UI["sweep"] else 10)
+            fps = RADAR_FPS if self.view == "radar" and UI["sweep"] else 10
+            clock.tick(min(fps, WIDE_FPS) if wide_view() and self.view == "radar" else fps)
 
             if self.args.screenshot and time.time() - start > self.args.shot_delay:
                 pygame.image.save(self.screen, self.args.screenshot)
