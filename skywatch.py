@@ -178,6 +178,12 @@ WARN_WMS = ("https://mesonet.agron.iastate.edu/cgi-bin/wms/us/wwa.cgi?SERVICE=WM
             "&LAYERS=warnings_p&STYLES=&SRS=EPSG:3857&BBOX={bbox}&WIDTH={w}&HEIGHT={h}&FORMAT=image/png&TRANSPARENT=true")
 SAT_LOOP_FRAMES, SAT_LOOP_STEP_MIN = 10, 10   # GOES frames in the loop, minutes apart (GIBS has one every 10)
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
+# Backup radar when Iowa State's server is down: NOAA's own MRMS reflectivity mosaic (live frame only, no loop)
+WX_RADAR_BACKUP_WMS = ("https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?SERVICE=WMS&VERSION=1.1.1"
+                       "&REQUEST=GetMap&LAYERS=conus_bref_qcd&STYLES=&SRS=EPSG:3857&BBOX={bbox}"
+                       "&WIDTH=256&HEIGHT=256&FORMAT=image/png&TRANSPARENT=true")
+WX_RADAR_BACKUP_CREDIT = "Radar: NOAA MRMS (backup)"
+IEM_RETRY_S = 600             # while on the backup, check Iowa State again this often
 USER_AGENT = "SkyWatch/1.0 (Raspberry Pi hobby aircraft display)"
 CACHE_DIR = os.path.expanduser("~/.cache/skywatch")
 SETTINGS_FILE = os.path.expanduser("~/.config/skywatch/settings.json")
@@ -1559,6 +1565,8 @@ class Weather(threading.Thread):
         self.pending = set()
         self.q = queue.Queue()
         self.sat_latest = None       # newest GOES frame time GIBS has (it runs ~30-60 min behind)
+        self.iem_down_until = 0.0    # Iowa State radar unreachable: use NOAA's backup until then
+        self.radar_src = "iem"       # "iem" or "noaa" - which one the live radar layer came from
         self._sat_probe_at = 0.0
 
     def info(self, kind):
@@ -1623,7 +1631,40 @@ class Weather(threading.Thread):
             for k in [k for k, v in self.cache.items() if now - v[2] > 900]:
                 del self.cache[k]          # overlays nobody has looked at for 15 min
 
+    def _radar_tile(self, kind, z, x, y):
+        """Radar from Iowa State; if their server is down, NOAA's MRMS mosaic for the live frame."""
+        if time.time() >= self.iem_down_until:
+            try:
+                r = self.session.get(self.info(kind)[0].format(z=z, x=x, y=y), timeout=8)
+                if r.status_code < 500:
+                    r.raise_for_status()           # a 404 is just a missing tile, not an outage
+                    if kind == "radar" and self.radar_src != "iem":
+                        print("radar: Iowa State is back, leaving the NOAA backup")
+                    if kind == "radar":
+                        self.radar_src = "iem"
+                    return pygame.image.load(io.BytesIO(r.content), "tile.png")
+                raise requests.HTTPError(f"{r.status_code} from Iowa State")
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as e:
+                if isinstance(e, requests.HTTPError) and "from Iowa State" not in str(e):
+                    raise
+                print(f"radar: Iowa State unreachable ({type(e).__name__}); using NOAA backup "
+                      f"for {IEM_RETRY_S // 60} min")
+                self.iem_down_until = time.time() + IEM_RETRY_S
+        if kind != "radar":
+            raise RuntimeError("past radar frames need Iowa State")   # loop just holds on the live frame
+        size = 2 * math.pi * 6378137.0 / 2 ** z
+        x0, y1 = -math.pi * 6378137.0 + x * size, math.pi * 6378137.0 - y * size
+        bbox = f"{x0:.1f},{y1 - size:.1f},{x0 + size:.1f},{y1:.1f}"
+        r = self.session.get(WX_RADAR_BACKUP_WMS.format(bbox=bbox), timeout=15)
+        r.raise_for_status()
+        if not r.headers.get("Content-Type", "").startswith("image/"):
+            raise RuntimeError("NOAA radar returned an error page")
+        self.radar_src = "noaa"
+        return pygame.image.load(io.BytesIO(r.content), "tile.png")
+
     def _tile(self, kind, z, x, y):
+        if kind.startswith("radar"):
+            return self._radar_tile(kind, z, x, y)
         url, _, _, _, disk = self.info(kind)
         path = os.path.join(CACHE_DIR, "tiles", disk, str(z), str(x), f"{y}.png") if disk else None
         if path and os.path.exists(path):
@@ -2472,7 +2513,9 @@ class App:
 
     def credit(self):
         sat = UI["basemap"] == "sat"
-        parts = [SAT_MAP_CREDIT if sat else MAP_CREDIT] + [WX_CREDIT[k] for k in ("radar", "sat") if WX[k]]
+        radar = WX_RADAR_BACKUP_CREDIT if self.weather.radar_src == "noaa" else WX_CREDIT["radar"]
+        parts = [SAT_MAP_CREDIT if sat else MAP_CREDIT] + \
+            [radar if k == "radar" else WX_CREDIT[k] for k in ("radar", "sat") if WX[k]]
         return "   ".join(parts) if len(parts) == 1 else ("Imagery: Esri   " if sat else "Map: Esri   ") + "   ".join(parts[1:])
 
     def toggle_basemap(self):
@@ -3961,7 +4004,8 @@ class App:
             m.project(TRACK_SAVED["lat"], TRACK_SAVED["lon"])
         pygame.draw.circle(scr, HOME, (int(hx), int(hy)), 5)
         pygame.draw.circle(scr, HOME, (int(hx), int(hy)), 10, 1)
-        parts = ["Esri"] + [{"radar": "NEXRAD/IEM", "sat": "NASA GOES"}[k] for k in ("radar", "sat") if L[k]]
+        radar = "NOAA MRMS (backup)" if self.weather.radar_src == "noaa" else "NEXRAD/IEM"
+        parts = ["Esri"] + [{"radar": radar, "sat": "NASA GOES"}[k] for k in ("radar", "sat") if L[k]]
         if L["warn"]:
             parts.append("NWS")
         if L["wind"] or L["temps"]:
