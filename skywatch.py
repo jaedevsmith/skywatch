@@ -16,6 +16,7 @@ or in a list) to open its detail card, tap the detail card for the next plane,
 tap an alert banner to jump to that aircraft.  Keys: 1/2/3, arrows, Esc/q.
 """
 import argparse
+import bisect
 import calendar
 import io
 import itertools
@@ -156,6 +157,9 @@ RADAR_LOOP_MINUTES = list(range(45, 0, -5))   # past frames for the animated loo
 RADAR_LOOP_FRAME_S, RADAR_LOOP_HOLD_S = 0.45, 1.8
 WX_SAT_URL = ("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GOES-East_ABI_GeoColor/default/default/"
               "GoogleMapsCompatible_Level7/{z}/{y}/{x}.png")
+REPLAY_STEP_S, REPLAY_KEEP_MIN = 20, 150   # aircraft position history for the loop replay
+REPLAY_KEYS = ("hex", "lat", "lon", "track", "alt", "rate", "ground", "emerg", "mil", "callsign", "reg")
+SAT_LOOP_FRAMES, SAT_LOOP_STEP_MIN = 10, 10   # GOES frames in the loop, minutes apart (GIBS has one every 10)
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
 USER_AGENT = "SkyWatch/1.0 (Raspberry Pi hobby aircraft display)"
 CACHE_DIR = os.path.expanduser("~/.cache/skywatch")
@@ -464,6 +468,7 @@ class Store:
         self.planes = {}
         self.trails = {}
         self.last_seen = {}
+        self.history = deque()       # (time, {hex: small plane dict}) every REPLAY_STEP_S, for the loop replay
         self.source = "-"
         self.last_ok = 0.0
         self.error = None
@@ -485,9 +490,37 @@ class Store:
                 self.trails.pop(h, None)
                 self.last_seen.pop(h, None)
             self.planes = new
+            if not self.history or now - self.history[-1][0] >= REPLAY_STEP_S:
+                self.history.append((now, {h: {k: p[k] for k in REPLAY_KEYS} for h, p in new.items()}))
+                while self.history and now - self.history[0][0] > REPLAY_KEEP_MIN * 60:
+                    self.history.popleft()
             self.source = source
             self.last_ok = now
             self.error = None
+
+    def replay(self, t, trail_s=300):
+        """Planes (and short trails) as they were at time t, or None if there's no history that far back."""
+        with self.lock:
+            hist = list(self.history)
+        if not hist or t < hist[0][0] - REPLAY_STEP_S or t > hist[-1][0] + 60:
+            return None
+        times = [h[0] for h in hist]
+        i = max(0, min(len(hist) - 1, bisect.bisect_right(times, t) - 1))
+        at, snap = hist[i]
+        if abs(at - t) > 120:
+            return None
+        clat, clon, rng = CENTER["lat"], CENTER["lon"], RANGE_MI
+        planes, trails = [], {}
+        for h, p in snap.items():
+            d = haversine_mi(clat, clon, p["lat"], p["lon"])
+            if d <= rng:
+                q = dict(p)
+                q["dist"] = d
+                planes.append(q)
+                trails[h] = [(s_[h]["lat"], s_[h]["lon"]) for tt, s_ in hist[:i + 1]
+                             if at - tt <= trail_s and h in s_]
+        planes.sort(key=lambda p: p["dist"])
+        return planes, trails
 
     def snapshot(self):
         clat, clon, rng = CENTER["lat"], CENTER["lon"], RANGE_MI
@@ -1494,13 +1527,48 @@ class Weather(threading.Thread):
         self.cache = {}            # key -> [built_at, surface, last_used]
         self.pending = set()
         self.q = queue.Queue()
+        self.sat_latest = None       # newest GOES frame time GIBS has (it runs ~30-60 min behind)
+        self._sat_probe_at = 0.0
+
+    def info(self, kind):
+        if kind.startswith("sat@"):    # a past GOES frame: "sat@2026-12-06T07:00:00Z" (never changes)
+            url, maxz, _, dz, disk = self.KINDS["sat"]
+            return url.replace("/default/default/", f"/default/{kind[4:]}/"), maxz, 86400, dz, disk
+        return self.KINDS[kind]
+
+    def sat_times(self):
+        """ISO times for the satellite loop, oldest first; None until the newest frame has been found."""
+        if time.time() - self._sat_probe_at > 600:
+            self._sat_probe_at = time.time()
+            threading.Thread(target=self._probe_sat, daemon=True).start()
+        if not self.sat_latest:
+            return None
+        return [time.strftime("%Y-%m-%dT%H:%M:00Z",
+                              time.gmtime(self.sat_latest - k * SAT_LOOP_STEP_MIN * 60))
+                for k in range(SAT_LOOP_FRAMES - 1, -1, -1)]
+
+    def _probe_sat(self):
+        wait_awake()
+        step = SAT_LOOP_STEP_MIN * 60
+        t = int(time.time() // step * step)
+        for _ in range(18):            # look back up to 3 hours
+            stamp = time.strftime("%Y-%m-%dT%H:%M:00Z", time.gmtime(t))
+            try:
+                url = self.info("sat@" + stamp)[0].format(z=3, x=2, y=3)
+                if self.session.get(url, timeout=15).status_code == 200:
+                    self.sat_latest = t
+                    return
+            except Exception:  # noqa: BLE001
+                self._sat_probe_at = time.time() - 540    # network hiccup: try again in a minute
+                return
+            t -= step
 
     def get(self, kind, layer):
         key = (kind, round(layer.lat, 4), round(layer.lon, 4), round(layer.mpp, 2), layer.rect.size,
                (layer.center[0] - layer.rect.x, layer.center[1] - layer.rect.y))
         now = time.time()
         ent = self.cache.get(key)
-        if (ent is None or now - ent[0] > self.KINDS[kind][2]) and key not in self.pending:
+        if (ent is None or now - ent[0] > self.info(kind)[2]) and key not in self.pending:
             self.pending.add(key)
             self.q.put(key)
         if ent:
@@ -1525,7 +1593,7 @@ class Weather(threading.Thread):
                 del self.cache[k]          # overlays nobody has looked at for 15 min
 
     def _tile(self, kind, z, x, y):
-        url, _, _, _, disk = self.KINDS[kind]
+        url, _, _, _, disk = self.info(kind)
         path = os.path.join(CACHE_DIR, "tiles", disk, str(z), str(x), f"{y}.png") if disk else None
         if path and os.path.exists(path):
             return pygame.image.load(path)
@@ -1538,7 +1606,7 @@ class Weather(threading.Thread):
         return pygame.image.load(io.BytesIO(r.content), "tile.png")
 
     def _build(self, kind, lat, lon, mpp, size, offset):
-        _, maxz, _, dz, _ = self.KINDS[kind]
+        _, maxz, _, dz, _ = self.info(kind)
         zf = math.log2(m_per_px(lat, 0) / mpp)
         z = max(3, min(maxz, math.ceil(zf) + dz))
         sc = m_per_px(lat, z) / mpp                      # tile px -> screen px (may be > 1 = upscaled)
@@ -2150,46 +2218,71 @@ class App:
 
     def toggle_wx(self, key):
         WX[key] = not WX[key]
-        if key == "loop" and WX["loop"]:
-            WX["radar"] = True             # the loop is the radar, animated
-        if key == "radar" and not WX["radar"]:
+        if key == "loop" and WX["loop"] and not (WX["radar"] or WX["sat"]):
+            WX["radar"] = True             # nothing to animate yet: start with the radar
+        if key in ("radar", "sat") and not (WX["radar"] or WX["sat"]):
             WX["loop"] = False
         save_settings()
 
-    def draw_radar_loop(self, layer, rr):
-        """Last ~45 minutes of NEXRAD, 5 minutes a frame, holding on the live one."""
-        scr = self.screen
-        frames = [(f"-{m} min", self.weather.get(f"radar-m{m:02d}", layer)) for m in RADAR_LOOP_MINUTES]
-        frames.append(("Now", self.weather.get("radar", layer)))
+    @staticmethod
+    def loop_pick(frames):
+        """frames: [(label, surface or None)] oldest first -> (index, label, surface, loaded indexes) to show now."""
         ready = [(i, lab, f) for i, (lab, f) in enumerate(frames) if f is not None]
         if not ready:
-            return False
+            return None
         n = len(frames)
-        cycle = n * RADAR_LOOP_FRAME_S + RADAR_LOOP_HOLD_S
-        t = time.time() % cycle
+        t = time.time() % (n * RADAR_LOOP_FRAME_S + RADAR_LOOP_HOLD_S)
         want = min(n - 1, int(t / RADAR_LOOP_FRAME_S))
         i, lab, f = max((r for r in ready if r[0] <= want), default=ready[0], key=lambda r: r[0])
-        scr.blit(f, rr.topleft)
-        # time strip: ticks for each frame, the current one lit
+        return i, lab, f, {r[0] for r in ready}
+
+    def radar_loop_frames(self, layer):
+        frames = [(f"-{m} min", self.weather.get(f"radar-m{m:02d}", layer)) for m in RADAR_LOOP_MINUTES]
+        return frames + [("Now", self.weather.get("radar", layer))]
+
+    def sat_loop_frames(self, layer):
+        times = self.weather.sat_times()
+        if not times:
+            return None
+        out = []
+        for t in times:
+            local = time.strftime("%I:%M %p", time.localtime(calendar.timegm(time.strptime(t, "%Y-%m-%dT%H:%M:00Z"))))
+            out.append((local.lstrip("0"), self.weather.get("sat@" + t, layer)))
+        return out
+
+    def draw_loop_strip(self, rr, n, i, loaded, text):
+        scr = self.screen
         x0, y0 = rr.x + 10, rr.bottom - 30
-        box = pygame.Rect(x0 - 6, y0 - 8, n * 12 + 90, 26)
+        tw = self.f["xs"].size(text)[0]
+        box = pygame.Rect(x0 - 6, y0 - 8, n * 12 + tw + 18, 26)
         sh = pygame.Surface(box.size, pygame.SRCALPHA)
         sh.fill((0, 0, 0, 150))
         scr.blit(sh, box.topleft)
-        loaded = {r[0] for r in ready}
         for k in range(n):
             col = ACCENT if k == i else ((120, 130, 145) if k in loaded else (55, 62, 72))
             pygame.draw.rect(scr, col, (x0 + k * 12, y0 + (0 if k == i else 3), 8, 10 if k == i else 4))
-        txt = lab if len(ready) == n else f"{lab}  ({len(ready)}/{n})"
-        self.text(txt, "xs", TEXT, (x0 + n * 12 + 6, y0 + 5), "midleft")
-        return True
+        self.text(text, "xs", TEXT, (x0 + n * 12 + 6, y0 + 5), "midleft")
 
     def draw_wx(self, layer, rr):
-        """Satellite under, radar over, labels back on top of the satellite. Call with clip set to rr."""
+        """Satellite under, radar over, labels back on top of the satellite. Call with clip set to rr.
+        With Loop on, whichever of the two are checked animate."""
         scr = self.screen
-        waiting = []
-        if WX["sat"]:
+        waiting, strip = [], []
+        self.loop_t = None
+        sat_loop = self.sat_loop_frames(layer) if (WX["sat"] and WX["loop"]) else None
+        sat_pick = self.loop_pick(sat_loop) if sat_loop else None
+        if WX["sat"] and sat_pick:
+            scr.blit(sat_pick[2], rr.topleft)
+            lab = self.weather.get("labels", layer)
+            if lab:
+                scr.blit(lab, rr.topleft)
+            strip.append(("Sat " + sat_pick[1], sat_pick, len(sat_loop)))
+            if not WX["radar"] and sat_pick[0] < len(sat_loop) - 1:   # sat-only loop: planes follow its clock
+                self.loop_t = self.weather.sat_latest - (len(sat_loop) - 1 - sat_pick[0]) * SAT_LOOP_STEP_MIN * 60
+        elif WX["sat"]:
             sat = self.weather.get("sat", layer)
+            if WX["loop"]:
+                waiting.append("satellite loop")
             if sat:
                 scr.blit(sat, rr.topleft)
                 lab = self.weather.get("labels", layer)
@@ -2198,7 +2291,14 @@ class App:
             else:
                 waiting.append("satellite")
         if WX["radar"] and WX["loop"]:
-            if not self.draw_radar_loop(layer, rr):
+            frames = self.radar_loop_frames(layer)
+            pick = self.loop_pick(frames)
+            if pick:
+                scr.blit(pick[2], rr.topleft)
+                strip.insert(0, ("Radar " + pick[1], pick, len(frames)))
+                mins = (RADAR_LOOP_MINUTES + [0])[pick[0]]
+                self.loop_t = time.time() - mins * 60 if mins else None
+            else:
                 waiting.append("radar loop")
         elif WX["radar"]:
             rad = self.weather.get("radar", layer)
@@ -2206,8 +2306,12 @@ class App:
                 scr.blit(rad, rr.topleft)
             else:
                 waiting.append("radar")
+        if strip:
+            _, (i, _, _, loaded), n = strip[0]
+            text = "   ".join(lab + ("" if len(p[3]) == m else f" ({len(p[3])}/{m})") for lab, p, m in strip)
+            self.draw_loop_strip(rr, n, i, loaded, text)
         if waiting:
-            self.text("Loading " + " + ".join(waiting) + ELL, "s", ACCENT, (rr.centerx, rr.bottom - 40), "center")
+            self.text("Loading " + " + ".join(waiting) + ELL, "s", ACCENT, (rr.centerx, rr.bottom - 52), "center")
 
     def credit(self):
         sat = UI["basemap"] == "sat"
@@ -2623,9 +2727,15 @@ class App:
         self.draw_radar_ships(self.map, rr)
 
         sel = self.selected
-        for p in reversed(planes):            # closest drawn last = on top
+        live = planes
+        shown, trails_shown = planes, trails
+        if self.loop_t:                       # radar/sat loop playing a past frame: planes where they were then
+            r = self.store.replay(self.loop_t)
+            if r:
+                shown, trails_shown = r
+        for p in reversed(shown):             # closest drawn last = on top
             col = alt_color(p)
-            tr = trails.get(p["hex"], [])
+            tr = trails_shown.get(p["hex"], [])
             if len(tr) > 1:
                 pts = [self.map.project(la, lo) for la, lo in tr]
                 dark = (col.r // 2, col.g // 2, col.b // 2)

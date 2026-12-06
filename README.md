@@ -29,7 +29,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 - **Range** − / + in the top bar: 10 to 100 mi for aircraft, 3 to 35 mi for ships.
 - **Location** button: one-tap presets for home, local airports and bases, 24 major US airports and 18 world hubs, plus "tap the map to move".
 - **Radar / Sat** checkboxes: NOAA NEXRAD precipitation and NASA GOES-East satellite (true color by day, infrared at night), overlaid on the maps.
-- **Loop** checkbox: animates the radar over the last 45 minutes (10 frames, 5 minutes apart, pausing on the live frame), with a time strip in the corner of the map.
+- **Loop** checkbox: animates whatever overlay is on. Radar plays the last 45 minutes (10 frames, 5 minutes apart); satellite plays the last 10 GOES frames (10 minutes apart, about an hour behind real time). It pauses on the newest frame, with a time strip in the corner of the map. Aircraft replay along with it, drawn where they were at each frame's time (from history the Pi keeps in memory, so it fills in over the first 45 minutes after a restart).
 - **Ghost ships** (not heard in the last hour) can be shown or hidden on the Ships map from Settings > DISPLAY.
 - **Alerts:** emergency squawks (7500, 7600, 7700) get a red banner until you tap it. A new military aircraft gets an amber banner for 20 seconds and stays highlighted in the lists.
 - **Route sanity check:** route databases match by flight number and are often stale. If the plane's position and heading don't fit the listed route, it shows "Route unverified" instead of a wrong route.
