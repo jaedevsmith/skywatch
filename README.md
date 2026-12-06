@@ -15,10 +15,10 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 
 ## Features
 
-- **RADAR**: a dark map with range rings and a sweep. Planes are colored by altitude, point along their heading and leave trails. The nearest planes are listed on the right.
+- **RADAR**: a dark map with range rings and a sweep (both can be turned off in Settings > DISPLAY). Drag the map with a finger to pan it. Planes are colored by altitude, point along their heading and leave trails. The nearest planes are listed on the right.
 - **LIST**: every plane in range, nearest first, with type, route, altitude, speed, distance and direction.
 - **DETAIL**: callsign, airline, route (e.g. ATL → MOB), a **progress bar with miles to go and ETA**, any FAA delay or ground stop at either airport, altitude, speed, heading, climb rate, squawk, aircraft type, registration, owner and a photo when one exists. Tap the card to step to the next plane.
-- **SHIPS**: AIS ship positions in Mobile Bay, with type, status, inbound or outbound in the ship channel, destination and size. Only ships heard in the last hour appear on the map.
+- **SHIPS**: AIS ship positions in Mobile Bay, with type, status, inbound or outbound in the ship channel, destination and size. Only ships heard in the last hour appear on the map. Drag the map to pan, or tap an empty spot to center there.
 - **FOLLOW**: tap **☆ FOLLOW** on any plane's detail card, or add a tail number (or ICAO hex) on the FOLLOW tab. Followed aircraft are checked worldwide every 30 seconds and starred in gold everywhere. When one is airborne, SkyWatch **auto-tracks** it: the radar jumps to wherever it is and follows it, stepping the map along as it moves, with a gold banner and a **STOP** button. Tracking ends by itself when the plane lands. STOP pauses auto-tracking for every followed plane currently in the air, until each one lands. You can also TRACK one manually from the list or turn auto-track off.
 - **LOGBOOK**: every plane that passes over home is logged to SQLite (`~/.local/share/skywatch/logbook.db`). It shows today's count, types and busiest hour, a 14-day chart, records (closest pass, farthest origin and destination), and your **aircraft types collected**, with a "New type spotted" pop-up the first time a type flies over. Logging pauses while you're tracking or centered somewhere else.
 - **SKY**: a live chart of the sky over home, looking straight up with north at the top. Stars and constellations are at their real positions, plus the sun, the moon with its phase, bright satellites (sunlit ones in white) with the **ISS** in gold, and the planes overhead in red.
@@ -33,7 +33,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 - **Alerts:** emergency squawks (7500, 7600, 7700) get a red banner until you tap it. A new military aircraft gets an amber banner for 20 seconds and stays highlighted in the lists.
 - **Route sanity check:** route databases match by flight number and are often stale. If the plane's position and heading don't fit the listed route, it shows "Route unverified" instead of a wrong route.
 - **⚙ Settings**, in three pages:
-  - **DISPLAY**: radar sweep, the quiet-sky screen, the ISS banner, waking for severe warnings, auto-sleep, SLEEP NOW, and **sleep on a schedule** (e.g. 10 PM to 7 AM; a touch wakes it temporarily).
+  - **DISPLAY**: radar sweep, range rings, the quiet-sky screen, the ISS banner, waking for severe warnings, auto-sleep, SLEEP NOW, and **sleep on a schedule** (e.g. 10 PM to 7 AM; a touch wakes it temporarily).
   - **FILTERS**: show or hide airliners, regional and business jets, light aircraft, helicopters and "other", by each plane's ADS-B category; hide planes with no known route; lowest and highest altitude. Emergencies, followed planes and the tracked plane always show.
   - **WIFI & POWER**: WiFi scan and connect with an on-screen keyboard, device info, and Restart app / Reboot / Shut down. Each of those three needs a second tap to confirm.
 - **Sleep mode:** **SLEEP NOW** or **AUTO-SLEEP** after 5, 15, 30 or 60 minutes with no touch. The HDMI output turns off and all network activity pauses (aircraft, routes, ships, follow list, weather). Any touch wakes it and refreshes. The waking touch never presses a button. Follow-list auto-tracking is paused while asleep too.

@@ -261,7 +261,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
+UI = {"sweep": True, "rings": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
         "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
@@ -1819,7 +1819,7 @@ class FrameBuffer:
 
 
 class TouchReader(threading.Thread):
-    """Reads the USB touchscreen directly via evdev and queues taps as (x, y) in 0..1."""
+    """Reads the USB touchscreen directly via evdev and queues ("down"|"move"|"up", x, y), x/y in 0..1."""
 
     def __init__(self, q):
         super().__init__(daemon=True)
@@ -1859,18 +1859,29 @@ class TouchReader(threading.Thread):
                     return (v - i.min) / float((i.max - i.min) or 1)
 
                 x = y = None
-                down = False
+                pending = None          # "down" / "up" waiting for the end of this report
+                held = moved = False
                 for ev in dev.read_loop():
                     if ev.type == e.EV_ABS:
                         if ev.code in (e.ABS_X, e.ABS_MT_POSITION_X):
                             x = norm(ev.code, ev.value)
+                            moved = True
                         elif ev.code in (e.ABS_Y, e.ABS_MT_POSITION_Y):
                             y = norm(ev.code, ev.value)
-                    elif ev.type == e.EV_KEY and ev.code in (e.BTN_TOUCH, e.BTN_LEFT) and ev.value == 1:
-                        down = True
-                    elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT and down and x is not None and y is not None:
-                        self.q.put((min(max(x, 0), 1), min(max(y, 0), 1)))
-                        down = False
+                            moved = True
+                    elif ev.type == e.EV_KEY and ev.code in (e.BTN_TOUCH, e.BTN_LEFT):
+                        pending = "down" if ev.value else "up"
+                    elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT and x is not None and y is not None:
+                        pt = (min(max(x, 0), 1), min(max(y, 0), 1))
+                        if pending == "down" and not held:
+                            held = True
+                            self.q.put(("down",) + pt)
+                        elif pending == "up" and held:
+                            held = False
+                            self.q.put(("up",) + pt)
+                        elif held and moved:
+                            self.q.put(("move",) + pt)
+                        pending, moved = None, False
             except Exception as ex:  # noqa: BLE001 - unplugged etc.; keep retrying
                 print("touch error:", ex)
                 time.sleep(3)
@@ -1986,6 +1997,9 @@ class App:
         self.last_touch = time.time()
         self.last_cycle = time.time()
         self.last_tap = 0.0
+        self.gest = None             # finger currently on the glass: {"start", "drag"}
+        self.drag_off = None         # (dx, dy) while dragging a map
+        self.map_fallback = {}       # "radar"/"ships" -> (old surface, offset) until the new map loads
         self.photo_cache = {}
         self._text_cache = {}
 
@@ -2165,6 +2179,77 @@ class App:
         self.selected = None
         self.move_mode = False
         self.view = "radar"
+
+    def blit_map(self, which, m, rr):
+        if m.surface:
+            self.map_fallback.pop(which, None)
+            self.screen.blit(m.surface, rr.topleft)
+        elif which in self.map_fallback:      # new spot still loading: keep showing the old map, shifted
+            surf, (dx, dy) = self.map_fallback[which]
+            self.screen.blit(surf, (rr.x + dx, rr.y + dy))
+
+    def apply_drag(self, rr):
+        """While a finger drags the map, slide everything drawn in the map area along with it."""
+        if not self.drag_off:
+            return
+        dx, dy = self.drag_off
+        snap = self.screen.subsurface(rr).copy()
+        self.screen.fill(BG, rr)
+        self.screen.blit(snap, (rr.x + dx, rr.y + dy))
+
+    def finish_drag(self, dx, dy):
+        cx, cy = self.center
+        which = "ships" if self.view == "ships" else "radar"
+        m = self.ship_map if which == "ships" else self.map
+        if m.surface:
+            self.map_fallback[which] = (m.surface, (dx, dy))
+        elif which in self.map_fallback:
+            surf, (ox, oy) = self.map_fallback[which]
+            self.map_fallback[which] = (surf, (ox + dx, oy + dy))
+        lat, lon = m.unproject(cx - dx, cy - dy)
+        if which == "ships":
+            self.ship_center = (lat, lon)
+        else:
+            if self.track:
+                self.stop_track(manual=True, quiet=True)
+            set_center(lat, lon, f"{lat:.3f}, {lon:.3f}")
+
+    # touch gestures: a tap fires on release; a slide that starts on the map pans it
+    DRAG_PX = 14
+
+    def touch_down(self, pos):
+        self.last_touch = time.time()
+        if self.asleep:
+            self.gest = None
+            self.tap(pos)
+            return
+        self.gest = {"start": pos, "drag": False}
+
+    def touch_move(self, pos):
+        g = self.gest
+        if not g:
+            return
+        self.last_touch = time.time()
+        dx, dy = pos[0] - g["start"][0], pos[1] - g["start"][1]
+        if not g["drag"]:
+            if (self.view in ("radar", "ships") and self.radar_rect.collidepoint(g["start"])
+                    and math.hypot(dx, dy) > self.DRAG_PX):
+                g["drag"] = True
+            else:
+                return
+        self.drag_off = (dx, dy)
+
+    def touch_up(self, pos):
+        g, self.gest = self.gest, None
+        if not g:
+            return
+        if g["drag"]:
+            self.drag_off = None
+            dx, dy = pos[0] - g["start"][0], pos[1] - g["start"][1]
+            self.finish_drag(dx, dy)
+            self.last_tap = time.time()
+        else:
+            self.tap(g["start"])
 
     def recenter_at(self, pos):
         if self.track:
@@ -2416,20 +2501,20 @@ class App:
         rr = self.radar_rect
         cx, cy = self.center
         scr.set_clip(rr)
-        if self.map.surface:
-            scr.blit(self.map.surface, rr.topleft)
+        self.blit_map("radar", self.map, rr)
         self.draw_wx(self.map, rr)
         step = next((st for st in (1, 2, 5, 10, 15, 20, 25, 50, 100) if RANGE_MI / st <= 5), 100)
         rings = list(range(step, int(RANGE_MI) + 1, step))
         if not rings or rings[-1] < RANGE_MI:
             rings.append(RANGE_MI)
-        for v in rings:
-            rad = self.radius * v / RANGE_MI
-            pygame.draw.circle(scr, GRID, (cx, cy), int(rad), 1)
-            self.text(f"{v:g} mi", "xs", GRID, (cx + 4, cy - rad + 2))
-        pygame.draw.line(scr, (30, 48, 64), (cx - self.radius, cy), (cx + self.radius, cy))
-        pygame.draw.line(scr, (30, 48, 64), (cx, cy - self.radius), (cx, cy + self.radius))
-        self.text("N", "sb", GRID, (cx, cy - self.radius - 2), "midbottom")
+        if UI["rings"]:
+            for v in rings:
+                rad = self.radius * v / RANGE_MI
+                pygame.draw.circle(scr, GRID, (cx, cy), int(rad), 1)
+                self.text(f"{v:g} mi", "xs", GRID, (cx + 4, cy - rad + 2))
+            pygame.draw.line(scr, (30, 48, 64), (cx - self.radius, cy), (cx + self.radius, cy))
+            pygame.draw.line(scr, (30, 48, 64), (cx, cy - self.radius), (cx, cy + self.radius))
+            self.text("N", "sb", GRID, (cx, cy - self.radius - 2), "midbottom")
         if UI["sweep"]:
             self.draw_sweep(cx, cy)
 
@@ -2469,6 +2554,7 @@ class App:
             self.text(msg, "m", DIM, (cx, cy + 40), "center")
         if self.map.surface:
             self.text(self.credit(), "xs", (110, 120, 135), (rr.right - 6, rr.bottom - 4), "bottomright")
+        self.apply_drag(rr)
         scr.set_clip(None)
 
         # side panel: nearest aircraft
@@ -3401,8 +3487,7 @@ class App:
         m = self.ship_map
         ships = self.shipfeed.snapshot()
         scr.set_clip(rr)
-        if m.surface:
-            scr.blit(m.surface, rr.topleft)
+        self.blit_map("ships", m, rr)
         self.draw_wx(m, rr)
         self.hit(rr, "ship-recenter")     # empty map tap; ship taps registered below win
         sel = self.ship_sel
@@ -3434,10 +3519,11 @@ class App:
         if m.surface:
             self.text(self.credit(), "xs", (110, 120, 135), (rr.right - 6, rr.bottom - 4), "bottomright")
         src = "your receiver" if SHIP_SOURCE == "aiscatcher" else "Open Waters AIS"
-        self.text(f"Ships: {src}  -  tap map to recenter", "xs", (110, 120, 135), (rr.x + 8, rr.y + 6))
+        self.text(f"Ships: {src}  -  drag or tap the map to move", "xs", (110, 120, 135), (rr.x + 8, rr.y + 6))
         if not ships:
             msg = self.shipfeed.error or ("Loading ships" + ELL if not self.shipfeed.last_ok else "No ships reported")
             self.text(msg, "m", DIM, rr.center, "center")
+        self.apply_drag(rr)
         scr.set_clip(None)
 
         sr = self.side_rect
@@ -3681,6 +3767,7 @@ class App:
         self.text("SCREEN", "sb", DIM, (x, y))
         y += 34
         for key, label in (("sweep", "Radar sweep"),
+                           ("rings", "Range rings & mile labels"),
                            ("quiet_auto", "Switch the radar to the clock & forecast when the sky is empty"),
                            ("iss", "ISS pass countdown banner"),
                            ("wx_wake", "Severe weather warnings wake it from sleep"),
@@ -4050,14 +4137,23 @@ class App:
                         self.step_range(-1)
                     if e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
                         self.step_range(1)
-                elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not getattr(e, "touch", False):
+                elif e.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION) \
+                        and not getattr(e, "touch", False):
                     dw, dh = self.display.get_size()
-                    self.tap((int(e.pos[0] * SCREEN_W / dw), int(e.pos[1] * SCREEN_H / dh)))
-                elif e.type == pygame.FINGERDOWN:
-                    self.tap((int(e.x * SCREEN_W), int(e.y * SCREEN_H)))
+                    pos = (int(e.pos[0] * SCREEN_W / dw), int(e.pos[1] * SCREEN_H / dh))
+                    if e.type == pygame.MOUSEMOTION:
+                        if e.buttons[0]:
+                            self.touch_move(pos)
+                    elif e.button == 1:
+                        (self.touch_down if e.type == pygame.MOUSEBUTTONDOWN else self.touch_up)(pos)
+                elif e.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
+                    pos = (int(e.x * SCREEN_W), int(e.y * SCREEN_H))
+                    {pygame.FINGERDOWN: self.touch_down, pygame.FINGERMOTION: self.touch_move,
+                     pygame.FINGERUP: self.touch_up}[e.type](pos)
             while not self.taps.empty():
-                tx, ty = self.taps.get()
-                self.tap((int(tx * SCREEN_W), int(ty * SCREEN_H)))
+                kind, tx, ty = self.taps.get()
+                pos = (int(tx * SCREEN_W), int(ty * SCREEN_H))
+                {"down": self.touch_down, "move": self.touch_move, "up": self.touch_up}[kind](pos)
 
             now_ = time.time()
             in_window = UI["sched"] and self.in_sleep_window(now_)
