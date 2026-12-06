@@ -2096,7 +2096,8 @@ class TouchReader(threading.Thread):
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
-VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky", "weather", "wxmap"]
+TABS = ["wxmap", "weather", "radar", "list", "ships", "follow", "log", "sky"]   # bottom bar, left to right
+VIEWS = TABS + ["detail"]     # DETAIL opens by tapping a plane on the radar or list; no tab of its own
 TAB_LABELS = {"log": "LOGBOOK", "wxmap": "WX MAP"}
 
 
@@ -2831,14 +2832,14 @@ class App:
     def draw_tabs(self):
         y = SCREEN_H - self.TAB_H
         pygame.draw.rect(self.screen, PANEL, (0, y, SCREEN_W, self.TAB_H))
-        w = SCREEN_W // len(VIEWS)
-        for i, v in enumerate(VIEWS):
+        w = SCREEN_W // len(TABS)
+        for i, v in enumerate(TABS):
             r = pygame.Rect(i * w + 6, y + 8, w - 12, self.TAB_H - 14)
             active = v == self.view
             pygame.draw.rect(self.screen, (0, 70, 95) if active else PANEL2, r, border_radius=10)
             if active:
                 pygame.draw.rect(self.screen, ACCENT, r, 2, border_radius=10)
-            self.text(TAB_LABELS.get(v, v.upper()), "mb" if len(VIEWS) <= 7 else "sb", TEXT if active else DIM,
+            self.text(TAB_LABELS.get(v, v.upper()), "mb" if len(TABS) <= 7 else "sb", TEXT if active else DIM,
                       r.center, "center")
             self.hit(r, lambda v=v: setattr(self, "view", v))
 
@@ -4715,12 +4716,12 @@ class App:
                     if self.asleep:
                         self.wake()
                         continue
-                    if e.unicode and e.unicode in "123456789"[:len(VIEWS)]:
-                        self.view = VIEWS[int(e.unicode) - 1]
+                    if e.unicode and e.unicode in "123456789"[:len(TABS)]:
+                        self.view = TABS[int(e.unicode) - 1]
                     if e.key in (pygame.K_RIGHT, pygame.K_LEFT):
                         step = 1 if e.key == pygame.K_RIGHT else -1
-                        cur = VIEWS.index(self.view) if self.view in VIEWS else 0
-                        self.view = VIEWS[(cur + step) % len(VIEWS)]
+                        cur = TABS.index(self.view) if self.view in TABS else 0
+                        self.view = TABS[(cur + step) % len(TABS)]
                     if e.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
                         self.step_range(-1)
                     if e.key in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
@@ -4750,7 +4751,7 @@ class App:
             if self.asleep and UI["wx_wake"] and self.wx.wake_request:
                 self.wx.wake_request = False
                 self.wake()
-                self.view = "radar"
+                self.view = "wxmap"
             if self.asleep:
                 if self.sched_slept and not in_window:
                     self.wake()                       # schedule over: good morning
@@ -4777,8 +4778,8 @@ class App:
 
             if AUTO_CYCLE_SECONDS and time.time() - self.last_touch > 60 \
                     and time.time() - self.last_cycle > AUTO_CYCLE_SECONDS:
-                if self.view in VIEWS:
-                    self.view = VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
+                if self.view in TABS:
+                    self.view = TABS[(TABS.index(self.view) + 1) % len(TABS)]
                 self.last_cycle = time.time()
 
             self.draw(planes, trails, source, last_ok, error)
@@ -4796,7 +4797,7 @@ def main():
     ap.add_argument("--windowed", action="store_true", help="run in a window instead of fullscreen")
     ap.add_argument("--kms", action="store_true", help="use SDL's KMS driver instead of /dev/fb0")
     ap.add_argument("--demo", action="store_true", help="fake aircraft, for testing")
-    ap.add_argument("--view", choices=VIEWS + ["places"], default="radar", help="starting view")
+    ap.add_argument("--view", choices=VIEWS + ["places"], default="wxmap", help="starting view")
     ap.add_argument("--move", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--screenshot", help=argparse.SUPPRESS)
     ap.add_argument("--shot-delay", type=float, default=6, help=argparse.SUPPRESS)
