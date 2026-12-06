@@ -99,7 +99,6 @@ WORLD_AIRPORTS = [
     ("GRU  Sao Paulo", -23.4356, -46.4731), ("NAS  Nassau", 25.0390, -77.4662),
 ]
 
-FOLLOW_POLL_SECONDS = 30      # how often the follow list is checked worldwide
 TRACK_LOST_MINUTES = 20       # stop tracking if the plane hasn't been heard from this long
 MIL_BANNER_SECONDS = 20       # military banner shows this long when a new military plane appears
                               # (emergency squawk banners stay until you tap them)
@@ -107,7 +106,10 @@ MAX_ALT_FT = 40000            # hide anything above this altitude
 MIN_ALT_FT = 0                # raise (e.g. 1000) to hide low traffic
 SHOW_GROUND = False           # show aircraft sitting on the ground
 
-POLL_SECONDS = 5              # how often to pull positions (keep >= 3, be nice)
+POLL_SECONDS = 5              # how often to pull positions on the plane screens (keep >= 3, be nice)
+POLL_IDLE_SECONDS = 30        # ...and on WX MAP / WEATHER / SHIPS / LOGBOOK, which don't show planes
+                              # (the logbook, alerts and tracking keep working, just updated less often)
+FOLLOW_POLL_SECONDS = 60      # how often each followed aircraft is checked worldwide
 AUTO_CYCLE_SECONDS = 0        # 0 = views change only when tapped; e.g. 20 = rotate
 SCREEN_W, SCREEN_H = 1024, 600
 MAP_TILES = True              # dark street map under the radar
@@ -582,6 +584,38 @@ def make_session():
     return s
 
 
+# ---- polite polling: slow down when no plane screen is up, back off a source that says 429
+POLL_FAST = threading.Event()      # set by the app while a screen that shows planes is up
+POLL_FAST.set()
+BACKOFF = {}                       # source name -> {"until": time, "wait": seconds}
+BACKOFF_MIN_S, BACKOFF_MAX_S = 300, 3600
+
+
+def poll_every():
+    return POLL_SECONDS if POLL_FAST.is_set() else POLL_IDLE_SECONDS
+
+
+def backed_off(name):
+    return time.time() < BACKOFF.get(name, {}).get("until", 0)
+
+
+def note_rate_limit(name, r=None):
+    """A source said 429: leave it alone for a while (Retry-After if it gives one), doubling up to an hour."""
+    b = BACKOFF.setdefault(name, {"until": 0, "wait": 0})
+    try:
+        hint = int(r.headers.get("Retry-After", 0)) if r is not None else 0
+    except ValueError:
+        hint = 0
+    b["wait"] = min(BACKOFF_MAX_S, max(BACKOFF_MIN_S, hint, b["wait"] * 2))
+    b["until"] = time.time() + b["wait"]
+    print(f"{name}: rate limited (429); not asking it again for {b['wait'] // 60} min")
+
+
+def note_ok(name):
+    if BACKOFF.pop(name, None):
+        print(f"{name}: answering again")
+
+
 class Feed(threading.Thread):
     def __init__(self, store, session):
         super().__init__(daemon=True)
@@ -593,16 +627,20 @@ class Feed(threading.Thread):
             t0 = time.time()
             FEED_WAKE.clear()
             nm = min(250, math.ceil(RANGE_MI * NM_PER_MI) + 2)
-            for name, url in SOURCES:
+            live = [s for s in SOURCES if not backed_off(s[0])] or SOURCES[-1:]
+            for name, url in live:
                 try:
                     r = self.session.get(url.format(lat=CENTER["lat"], lon=CENTER["lon"], nm=nm), timeout=10)
+                    if r.status_code == 429:
+                        note_rate_limit(name, r)
                     r.raise_for_status()
                     data = r.json()
                     self.store.update(data.get("ac") or data.get("aircraft") or [], name)
+                    note_ok(name)
                     break
                 except Exception as e:  # noqa: BLE001 - keep the display alive no matter what
                     self.store.error = f"{name}: {type(e).__name__}"
-            FEED_WAKE.wait(max(1.0, POLL_SECONDS - (time.time() - t0)))
+            FEED_WAKE.wait(max(1.0, poll_every() - (time.time() - t0)))
 
 
 # ------------------------------------------------------------------ lookups (adsbdb)
@@ -827,8 +865,12 @@ class FollowWatcher(threading.Thread):
         self.status = {}     # key -> {"checked", "ac", "airborne", "last_air"}
 
     def check(self, e):
+        if backed_off("adsb.lol"):
+            return
         kind, val = ("reg", e["reg"]) if e.get("reg") else ("hex", e["hex"])
         r = self.session.get(f"https://api.adsb.lol/v2/{kind}/{val}", timeout=15)
+        if r.status_code == 429:
+            note_rate_limit("adsb.lol", r)
         r.raise_for_status()
         acs = [a for a in r.json().get("ac") or [] if a.get("lat") is not None]
         air = next((a for a in acs if a.get("alt_baro") != "ground"), None)
@@ -852,7 +894,7 @@ class FollowWatcher(threading.Thread):
                     self.check(e)
                 except Exception:  # noqa: BLE001
                     pass
-                time.sleep(max(2.0, FOLLOW_POLL_SECONDS / len(entries)))
+                time.sleep(max(5.0, FOLLOW_POLL_SECONDS / len(entries)))
 
     def check_now(self, e):
         threading.Thread(target=lambda: self._safe(e), daemon=True).start()
@@ -2142,7 +2184,8 @@ class TouchReader(threading.Thread):
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
 TABS = ["wxmap", "weather", "radar", "list", "ships", "follow", "log", "sky"]   # bottom bar, left to right
-VIEWS = TABS + ["detail"]     # DETAIL opens by tapping a plane on the radar or list; no tab of its own
+VIEWS = TABS + ["detail"]
+PLANE_VIEWS = {"radar", "list", "follow", "sky", "detail", "places"}   # screens that show live planes     # DETAIL opens by tapping a plane on the radar or list; no tab of its own
 TAB_LABELS = {"log": "LOGBOOK", "wxmap": "WX MAP"}
 
 
@@ -2873,7 +2916,7 @@ class App:
         clock = time.strftime("%I:%M %p").lstrip("0")
         cr = self.text(clock, "mb", TEXT, (g.left - 10, 22), "midright")
         age = now - last_ok if last_ok else None
-        ok = age is not None and age < max(30, POLL_SECONDS * 4)
+        ok = age is not None and age < max(30, poll_every() * 2 + 10)
         status = f"{source} {age:.0f}s" if age is not None else (error or "connecting" + ELL)
         if not ok and error:
             status = error
@@ -3218,7 +3261,7 @@ class App:
         if now - self.last_log < LOG_EVERY or self.args.demo:
             return
         self.last_log = now
-        if self.track or now - last_ok > 30 or haversine_mi(CENTER["lat"], CENTER["lon"], HOME_LAT, HOME_LON) > 0.1:
+        if self.track or now - last_ok > max(30, poll_every() * 2) or haversine_mi(CENTER["lat"], CENTER["lon"], HOME_LAT, HOME_LON) > 0.1:
             return
         rows = []
         for p in raw_planes:
@@ -4762,6 +4805,13 @@ class App:
             if UI["sleep_min"] and now_ - self.last_touch > UI["sleep_min"] * 60:
                 self.go_to_sleep()
                 continue
+
+            fast = self.view in PLANE_VIEWS or bool(self.track)
+            if fast and not POLL_FAST.is_set():
+                POLL_FAST.set()
+                FEED_WAKE.set()                       # back on a plane screen: fresh positions now
+            elif not fast and POLL_FAST.is_set():
+                POLL_FAST.clear()
 
             planes, trails, source, last_ok, error = self.store.snapshot()
             self.log_sample(planes, last_ok)
