@@ -73,7 +73,7 @@ To update later: `git pull && sudo systemctl restart skywatch`.
 
 ## Settings
 
-Defaults are at the top of `skywatch.py`. Put your own values in **`local_config.py`** (same folder, git-ignored). Any setting there overrides the default, and `git pull` won't touch it.
+Defaults are at the top of `skywatch_app/config.py`. Put your own values in **`local_config.py`** (same folder, git-ignored). Any setting there overrides the default, and `git pull` won't touch it.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -117,13 +117,27 @@ python3 skywatch.py --windowed --demo
 ```
 Keys: `1`–`8` switch views, `-` / `=` change range, `Esc` quits.
 
+Code layout: `skywatch.py` is a small launcher; the code is in `skywatch_app/`.
+
+| File | What's in it |
+|---|---|
+| `config.py` | every setting and constant (`local_config.py` overrides apply here) |
+| `state.py` | shared runtime state: center, range, display options, filters, follow list, settings file |
+| `aircraft.py` | the position store, feed polling, route/photo lookups, demo feed, follow watcher |
+| `weather.py`, `overlays.py` | conditions/forecast/alerts, and the radar/satellite/warning/wind map layers |
+| `maps.py`, `geo.py`, `fmt.py` | map tiles, distance/projection math, formatting |
+| `ships.py`, `logbook.py`, `astro.py`, `satellites.py` | the SHIPS, LOGBOOK and SKY data |
+| `display.py`, `system.py` | Pi framebuffer + touchscreen, WiFi/power helpers |
+| `app.py`, `main.py` | the App (startup, sleep, input, main loop) and the command line |
+| `ui/*.py` | one file per screen (radar, list, detail, wxmap, weather, ships, follow, logbook, sky, places, settings) plus the shared frame, map controls and drawing helpers; App inherits them all |
+
 ## How it draws (and troubleshooting)
 
 - On Pi OS Lite, SkyWatch writes frames straight to `/dev/fb0` and reads touch with evdev. SDL's KMS driver gave a black screen on a Pi 3 with Debian 13; `--kms` tries it anyway.
 - **"Out of range" or a black screen:** add `video=HDMI-A-1:1024x600@60` to the start of the single line in `/boot/firmware/cmdline.txt`.
 - **Touch does nothing:** check `lsusb` for the touch controller. If it isn't listed, use a data USB cable or the display's other micro-USB port.
 - **Logs:** `journalctl -u skywatch -f`. The first lines report the framebuffer and the touchscreen it found.
-- **Using your own ADS-B receiver:** run readsb or tar1090, and add `("local", "http://localhost/tar1090/data/aircraft.json")` to the top of `SOURCES`.
+- **Using your own ADS-B receiver:** run readsb or tar1090, and add `("local", "http://localhost/tar1090/data/aircraft.json")` to the top of `SOURCES` in `skywatch_app/config.py`.
 
 ## License
 
