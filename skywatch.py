@@ -168,6 +168,13 @@ WX_SAT_URL = ("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GOES-East_ABI_
               "GoogleMapsCompatible_Level7/{z}/{y}/{x}.png")
 REPLAY_STEP_S, REPLAY_KEEP_MIN = 20, 50    # aircraft position history for the loop replay (radar loop = 45 min)
 REPLAY_KEYS = ("hex", "lat", "lon", "track", "alt", "rate", "ground", "emerg", "mil", "callsign", "reg")
+WXMAP_RANGE_STEPS = [25, 50, 100, 150, 200, 300, 500]   # the WX MAP tab (no aircraft, so no feed limit)
+WXMAP_RANGE_MI = 150
+WIND_GRID = (9, 7)            # wind / temperature sample points across the WX MAP (columns, rows)
+WIND_REFRESH_S = 900
+WARN_REFRESH_S = 300
+WARN_WMS = ("https://mesonet.agron.iastate.edu/cgi-bin/wms/us/wwa.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap"
+            "&LAYERS=warnings_p&STYLES=&SRS=EPSG:3857&BBOX={bbox}&WIDTH={w}&HEIGHT={h}&FORMAT=image/png&TRANSPARENT=true")
 SAT_LOOP_FRAMES, SAT_LOOP_STEP_MIN = 10, 10   # GOES frames in the loop, minutes apart (GIBS has one every 10)
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
 USER_AGENT = "SkyWatch/1.0 (Raspberry Pi hobby aircraft display)"
@@ -294,6 +301,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False, "loop": False}
+WXMAP = {"radar": True, "sat": False, "loop": True, "wind": True, "temps": False, "warn": True}   # WX MAP tab layers
 UI = {"sweep": True, "rings": True, "radar_ships": True, "basemap": "dark", "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
@@ -345,7 +353,7 @@ def load_settings():
         WX[k] = bool(d.get("wx_" + k, False))
     UI["sweep"] = bool(d.get("sweep", True))
     UI["sleep_min"] = d.get("sleep_min", 0) if d.get("sleep_min", 0) in SLEEP_STEPS else 0
-    for store, key in ((UI, "ui"), (FILT, "filters")):
+    for store, key in ((UI, "ui"), (FILT, "filters"), (WXMAP, "wxmap")):
         for k, v in (d.get(key) or {}).items():
             if k in store and type(v) is type(store[k]):
                 store[k] = v
@@ -364,7 +372,7 @@ def save_settings():
         with open(SETTINGS_FILE, "w") as f:
             json.dump({"range": RANGE_MI, **(TRACK_SAVED or CENTER), **{"wx_" + k: v for k, v in WX.items()},
                        "sweep": UI["sweep"], "sleep_min": UI["sleep_min"], "ui": UI, "filters": FILT,
-                       "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"]}, f)
+                       "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"], "wxmap": WXMAP}, f)
     except OSError as e:
         print("couldn't save settings:", e)
 
@@ -1578,7 +1586,7 @@ class Weather(threading.Thread):
             try:
                 url = self.info("sat@" + stamp)[0].format(z=3, x=2, y=3)
                 if self.session.get(url, timeout=15).status_code == 200:
-                    self.sat_latest = t
+                    self.sat_latest = t - step     # one frame back: NASA fills in the newest frame's tiles over time
                     return
             except Exception:  # noqa: BLE001
                 self._sat_probe_at = time.time() - 540    # network hiccup: try again in a minute
@@ -1659,6 +1667,99 @@ class Weather(threading.Thread):
         elif kind.startswith("radar"):
             surf.set_alpha(225)
         return surf
+
+
+class WxMapData:
+    """NWS warning outlines (IEM WMS image) and an Open-Meteo wind/temperature grid for the WX MAP tab."""
+
+    def __init__(self, session):
+        self.session = session
+        self.warn = {}          # key -> (time, surface)
+        self.grid = {}          # key -> (time, [points])
+        self.pending = set()
+        self.error = None
+
+    @staticmethod
+    def _key(layer):
+        return (round(layer.lat, 3), round(layer.lon, 3), round(layer.mpp, 1))
+
+    def _spawn(self, key, fn, *args):
+        if key in self.pending:
+            return
+        self.pending.add(key)
+
+        def run():
+            try:
+                wait_awake()
+                fn(*args)
+                self.error = None
+            except Exception as e:  # noqa: BLE001
+                self.error = type(e).__name__
+                print("wx map data failed:", e)
+            finally:
+                self.pending.discard(key)
+        threading.Thread(target=run, daemon=True).start()
+
+    def warnings(self, layer):
+        key = ("warn",) + self._key(layer)
+        ent = self.warn.get(key)
+        if ent is None or time.time() - ent[0] > WARN_REFRESH_S:
+            self._spawn(key, self._fetch_warn, key, layer)
+        return ent[1] if ent else None
+
+    def _fetch_warn(self, key, layer):
+        rr = layer.rect
+        R = 6378137.0
+        lat0, lon0 = layer.unproject(rr.left, rr.bottom)
+        lat1, lon1 = layer.unproject(rr.right, rr.top)
+        mx = lambda lo: math.radians(lo) * R                                                     # noqa: E731
+        my = lambda la: R * math.log(math.tan(math.pi / 4 + math.radians(la) / 2))              # noqa: E731
+        bbox = f"{mx(lon0):.0f},{my(lat0):.0f},{mx(lon1):.0f},{my(lat1):.0f}"
+        r = self.session.get(WARN_WMS.format(bbox=bbox, w=rr.w, h=rr.h), timeout=20)
+        r.raise_for_status()
+        img = pygame.image.load(io.BytesIO(r.content), "warn.png")
+        surf = pygame.Surface(img.get_size(), pygame.SRCALPHA)
+        surf.blit(img, (0, 0))
+        thick = surf.copy()                       # the WMS draws 1 px outlines; fatten them so they read
+        for dx, dy in ((1, 0), (0, 1), (1, 1)):
+            thick.blit(surf, (dx, dy))
+        self.warn[key] = (time.time(), thick)
+        for k in [k for k in self.warn if k != key][:-4]:
+            self.warn.pop(k, None)
+
+    def points(self, layer):
+        key = ("grid",) + self._key(layer)
+        ent = self.grid.get(key)
+        if ent is None or time.time() - ent[0] > WIND_REFRESH_S:
+            self._spawn(key, self._fetch_grid, key, layer)
+        return ent[1] if ent else None
+
+    def _fetch_grid(self, key, layer):
+        rr = layer.rect
+        cols, rows = WIND_GRID
+        pts = []
+        for j in range(rows):
+            for i in range(cols):
+                sx = rr.x + (i + 0.5) * rr.w / cols
+                sy = rr.y + 24 + (j + 0.5) * (rr.h - 70) / rows      # clear of the loop strip and credits
+                pts.append(layer.unproject(sx, sy))
+        url = ("https://api.open-meteo.com/v1/forecast?latitude=" + ",".join(f"{a:.3f}" for a, _ in pts)
+               + "&longitude=" + ",".join(f"{b:.3f}" for _, b in pts)
+               + "&current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m"
+               "&wind_speed_unit=mph&temperature_unit=fahrenheit")
+        r = self.session.get(url, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict):
+            data = [data]
+        out = []
+        for (la, lo), d in zip(pts, data):
+            c = d.get("current") or {}
+            out.append({"lat": la, "lon": lo, "temp": c.get("temperature_2m"), "wind": c.get("wind_speed_10m"),
+                        "dir": c.get("wind_direction_10m"), "gust": c.get("wind_gusts_10m")})
+        self.grid[key] = (time.time(), out)
+        for k in [k for k in self.grid if k != key][:-4]:
+            self.grid.pop(k, None)
 
 
 # ------------------------------------------------------------------ ships (AIS)
@@ -1995,8 +2096,8 @@ class TouchReader(threading.Thread):
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
-VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky", "weather"]
-TAB_LABELS = {"log": "LOGBOOK"}
+VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky", "weather", "wxmap"]
+TAB_LABELS = {"log": "LOGBOOK", "wxmap": "WX MAP"}
 
 
 class App:
@@ -2045,6 +2146,7 @@ class App:
         self.shipfeed = ShipFeed(session)
         self.shipfeed.start()
         self.weather = Weather(session)
+        self.wxdata = WxMapData(session)
         self.weather.start()
         self.follow = FollowWatcher(session)
         self.follow.start()
@@ -2078,6 +2180,8 @@ class App:
                     "power": None}
         self.kb = None
         self.ship_range = SHIP_RANGE_MI
+        self.wxm_center = None          # WX MAP follows the radar's center until you drag it
+        self.wxm_range = WXMAP_RANGE_MI
         self.ship_center = SHIP_CENTER
         self.ship_sel = None
         self.ship_page = 0
@@ -2131,6 +2235,18 @@ class App:
             m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES,
                                           lat=self.ship_center[0], lon=self.ship_center[1],
                                           range_mi=self.ship_range, style=UI["basemap"])
+        return m
+
+    @property
+    def wxm_map(self):
+        lat, lon = self.wxm_center or (CENTER["lat"], CENTER["lon"])
+        key = ("wxm", round(lat, 4), round(lon, 4), self.wxm_range, UI["basemap"])
+        m = self.maps.get(key)
+        if m is None:
+            if len(self.maps) >= 6:
+                self.maps.pop(next(iter(self.maps)))
+            m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES,
+                                          lat=lat, lon=lon, range_mi=self.wxm_range, style=UI["basemap"])
         return m
 
     def go_to_sleep(self, scheduled=False):
@@ -2245,12 +2361,16 @@ class App:
         UI["sweep"] = not UI["sweep"]
         save_settings()
 
+    def wx_layers(self):
+        return WXMAP if self.view == "wxmap" else WX
+
     def toggle_wx(self, key):
-        WX[key] = not WX[key]
-        if key == "loop" and WX["loop"] and not (WX["radar"] or WX["sat"]):
-            WX["radar"] = True             # nothing to animate yet: start with the radar
-        if key in ("radar", "sat") and not (WX["radar"] or WX["sat"]):
-            WX["loop"] = False
+        L = self.wx_layers()
+        L[key] = not L[key]
+        if key == "loop" and L["loop"] and not (L["radar"] or L["sat"]):
+            L["radar"] = True              # nothing to animate yet: start with the radar
+        if key in ("radar", "sat") and not (L["radar"] or L["sat"]):
+            L["loop"] = False
         save_settings()
 
     @staticmethod
@@ -2292,25 +2412,26 @@ class App:
             pygame.draw.rect(scr, col, (x0 + k * 12, y0 + (0 if k == i else 3), 8, 10 if k == i else 4))
         self.text(text, "xs", TEXT, (x0 + n * 12 + 6, y0 + 5), "midleft")
 
-    def draw_wx(self, layer, rr):
+    def draw_wx(self, layer, rr, layers=None):
         """Satellite under, radar over, labels back on top of the satellite. Call with clip set to rr.
         With Loop on, whichever of the two are checked animate."""
         scr = self.screen
+        L = layers or WX
         waiting, strip = [], []
         self.loop_t = None
-        sat_loop = self.sat_loop_frames(layer) if (WX["sat"] and WX["loop"]) else None
+        sat_loop = self.sat_loop_frames(layer) if (L["sat"] and L["loop"]) else None
         sat_pick = self.loop_pick(sat_loop) if sat_loop else None
-        if WX["sat"] and sat_pick:
+        if L["sat"] and sat_pick:
             scr.blit(sat_pick[2], rr.topleft)
             lab = self.weather.get("labels", layer)
             if lab:
                 scr.blit(lab, rr.topleft)
             strip.append(("Sat " + sat_pick[1], sat_pick, len(sat_loop)))
-            if not WX["radar"] and sat_pick[0] < len(sat_loop) - 1:   # sat-only loop: planes follow its clock
+            if not L["radar"] and sat_pick[0] < len(sat_loop) - 1:   # sat-only loop: planes follow its clock
                 self.loop_t = self.weather.sat_latest - (len(sat_loop) - 1 - sat_pick[0]) * SAT_LOOP_STEP_MIN * 60
-        elif WX["sat"]:
+        elif L["sat"]:
             sat = self.weather.get("sat", layer)
-            if WX["loop"]:
+            if L["loop"]:
                 waiting.append("satellite loop")
             if sat:
                 scr.blit(sat, rr.topleft)
@@ -2319,7 +2440,7 @@ class App:
                     scr.blit(lab, rr.topleft)
             else:
                 waiting.append("satellite")
-        if WX["radar"] and WX["loop"]:
+        if L["radar"] and L["loop"]:
             frames = self.radar_loop_frames(layer)
             pick = self.loop_pick(frames)
             if pick:
@@ -2329,7 +2450,7 @@ class App:
                 self.loop_t = time.time() - mins * 60 if mins else None
             else:
                 waiting.append("radar loop")
-        elif WX["radar"]:
+        elif L["radar"]:
             rad = self.weather.get("radar", layer)
             if rad:
                 scr.blit(rad, rr.topleft)
@@ -2349,7 +2470,7 @@ class App:
 
     def toggle_basemap(self):
         # keep the current picture up until the other style's tiles arrive
-        for which, m in (("radar", self.map), ("ships", self.ship_map)):
+        for which, m in (("radar", self.map), ("ships", self.ship_map), ("wxmap", self.wxm_map)):
             if m.surface:
                 self.map_fallback[which] = (m.surface, (0, 0))
         UI["basemap"] = "dark" if UI["basemap"] == "sat" else "sat"
@@ -2397,6 +2518,10 @@ class App:
         return None
 
     def step_range(self, d):
+        if self.view == "wxmap":
+            i = WXMAP_RANGE_STEPS.index(self.wxm_range) if self.wxm_range in WXMAP_RANGE_STEPS else 0
+            self.wxm_range = WXMAP_RANGE_STEPS[max(0, min(len(WXMAP_RANGE_STEPS) - 1, i + d))]
+            return
         if self.view == "ships":
             i = SHIP_RANGE_STEPS.index(self.ship_range) if self.ship_range in SHIP_RANGE_STEPS else 0
             self.ship_range = SHIP_RANGE_STEPS[max(0, min(len(SHIP_RANGE_STEPS) - 1, i + d))]
@@ -2434,8 +2559,8 @@ class App:
 
     def finish_drag(self, dx, dy):
         cx, cy = self.center
-        which = "ships" if self.view == "ships" else "radar"
-        m = self.ship_map if which == "ships" else self.map
+        which = self.view if self.view in ("ships", "wxmap") else "radar"
+        m = {"ships": self.ship_map, "wxmap": self.wxm_map}.get(which) or self.map
         if m.surface:
             self.map_fallback[which] = (m.surface, (dx, dy))
         elif which in self.map_fallback:
@@ -2444,6 +2569,8 @@ class App:
         lat, lon = m.unproject(cx - dx, cy - dy)
         if which == "ships":
             self.ship_center = (lat, lon)
+        elif which == "wxmap":
+            self.wxm_center = (lat, lon)
         else:
             if self.track:
                 self.stop_track(manual=True, quiet=True)
@@ -2467,7 +2594,7 @@ class App:
         self.last_touch = time.time()
         dx, dy = pos[0] - g["start"][0], pos[1] - g["start"][1]
         if not g["drag"]:
-            if (self.view in ("radar", "ships") and self.radar_rect.collidepoint(g["start"])
+            if (self.view in ("radar", "ships", "wxmap") and self.radar_rect.collidepoint(g["start"])
                     and math.hypot(dx, dy) > self.DRAG_PX):
                 g["drag"] = True
             else:
@@ -2600,6 +2727,8 @@ class App:
             self.draw_sky(content, self.store.snapshot()[0])
         elif self.view == "weather":
             self.draw_weather(content)
+        elif self.view == "wxmap":
+            self.draw_wxmap()
         else:
             self.draw_detail(planes, content)
 
@@ -2649,7 +2778,7 @@ class App:
         bx = chip.right + 16
         for key, label in (("radar", "Radar"), ("loop", "Loop"), ("sat", "Sat")):
             box = pygame.Rect(bx, 12, 20, 20)
-            on = WX[key]
+            on = self.wx_layers()[key]
             pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, box, border_radius=4)
             pygame.draw.rect(scr, ACCENT if on else GRID, box, 2, border_radius=4)
             if on:
@@ -2661,6 +2790,8 @@ class App:
 
         if self.view == "ships":
             steps, cur = SHIP_RANGE_STEPS, self.ship_range
+        elif self.view == "wxmap":
+            steps, cur = WXMAP_RANGE_STEPS, self.wxm_range
         else:
             steps, cur = RANGE_STEPS, RANGE_MI
 
@@ -3734,6 +3865,175 @@ class App:
                 if ok:
                     self.hit(b, lambda d=d: setattr(self, "follow_page", self.follow_page + d))
             self.text(f"{self.follow_page + 1} / {pages}", "s", DIM, (585, by + 26), "center")
+
+    # ---------------------------------------------------------- WX MAP view (weather only, no aircraft)
+    @staticmethod
+    def wind_color(mph):
+        if mph is None or mph < 5:
+            return (150, 160, 175)
+        return (90, 210, 120) if mph < 15 else (240, 220, 90) if mph < 25 else (255, 150, 60) if mph < 35 \
+            else (255, 80, 80)
+
+    @staticmethod
+    def temp_color(f):
+        c = pygame.Color(0, 0, 0)
+        c.hsva = (260 - 260 * min(max((f - 20) / 80.0, 0), 1), 55, 100, 100)
+        return c
+
+    def draw_wind(self, m, pts, L):
+        scr = self.screen
+        for q in pts:
+            x, y = m.project(q["lat"], q["lon"])
+            if L["wind"] and q["wind"] is not None and q["dir"] is not None:
+                col = self.wind_color(q["wind"])
+                if q["wind"] < 1:
+                    pygame.draw.circle(scr, col, (int(x), int(y)), 5, 2)
+                else:
+                    th = math.radians(q["dir"] + 180)            # meteorological "from" -> arrow points downwind
+                    ln = 12 + min(q["wind"], 40) * 0.7
+                    dx, dy = math.sin(th), -math.cos(th)
+                    tip = (x + dx * ln / 2, y + dy * ln / 2)
+                    tail = (x - dx * ln / 2, y - dy * ln / 2)
+                    pygame.draw.line(scr, (0, 0, 0), tail, tip, 5)
+                    pygame.draw.line(scr, col, tail, tip, 3)
+                    px, py = -dy, dx
+                    head = [tip, (tip[0] - dx * 8 + px * 5, tip[1] - dy * 8 + py * 5),
+                            (tip[0] - dx * 8 - px * 5, tip[1] - dy * 8 - py * 5)]
+                    pygame.draw.polygon(scr, col, head)
+                    pygame.draw.polygon(scr, (0, 0, 0), head, 1)
+                lab = f"{q['wind']:.0f}"
+                if q.get("gust") and q["gust"] >= max(20, q["wind"] + 10):
+                    lab += f" g{q['gust']:.0f}"
+                self.text_sh(lab, "xs", col, (x + 10, y + 4))
+            if L["temps"] and q["temp"] is not None:
+                self.text_sh(f"{q['temp']:.0f}{DEG}", "sb", self.temp_color(q["temp"]),
+                             (x, y - 14) if L["wind"] else (x, y), "midbottom" if L["wind"] else "center")
+
+    def text_sh(self, s, font, color, pos, anchor="topleft"):
+        """Text with a dark outline, for labels over busy imagery."""
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            self.text(s, font, (0, 0, 0), (pos[0] + dx, pos[1] + dy), anchor)
+        return self.text(s, font, color, pos, anchor)
+
+    def draw_wxmap(self):
+        scr = self.screen
+        rr = self.radar_rect
+        m = self.wxm_map
+        L = WXMAP
+        scr.set_clip(rr)
+        self.blit_map("wxmap", m, rr)
+        lt = getattr(self, "loop_t", None)
+        self.draw_wx(m, rr, L)
+        self.loop_t = lt                         # the aircraft replay only follows the radar tab's loop
+        if L["warn"]:
+            w = self.wxdata.warnings(m)
+            if w:
+                scr.blit(w, rr.topleft)
+        if L["wind"] or L["temps"]:
+            pts = self.wxdata.points(m)
+            if pts:
+                self.draw_wind(m, pts, L)
+            else:
+                self.text("Loading wind" + ELL, "s", ACCENT, (rr.centerx, rr.y + 20), "center")
+        # home marker
+        hx, hy = m.project(CENTER["lat"], CENTER["lon"]) if not TRACK_SAVED else \
+            m.project(TRACK_SAVED["lat"], TRACK_SAVED["lon"])
+        pygame.draw.circle(scr, HOME, (int(hx), int(hy)), 5)
+        pygame.draw.circle(scr, HOME, (int(hx), int(hy)), 10, 1)
+        parts = ["Esri"] + [{"radar": "NEXRAD/IEM", "sat": "NASA GOES"}[k] for k in ("radar", "sat") if L[k]]
+        if L["warn"]:
+            parts.append("NWS")
+        if L["wind"] or L["temps"]:
+            parts.append("Open-Meteo")
+        self.text("   ".join(parts), "xs", (130, 140, 155), (rr.right - 6, rr.bottom - 4), "bottomright")
+        self.apply_drag(rr)
+        self.draw_basemap_button(rr)
+        scr.set_clip(None)
+        self.draw_wxmap_side(L)
+
+    def draw_wxmap_side(self, L):
+        scr, wx, now = self.screen, self.wx, time.time()
+        sr = self.side_rect
+        pygame.draw.rect(scr, PANEL, sr)
+        x, y = sr.x + 16, sr.y + 10
+        self.text("LAYERS", "sb", DIM, (x, y))
+        y += 30
+        opts = [("radar", "Radar"), ("loop", "Loop"), ("sat", "Satellite"), ("wind", "Wind"),
+                ("temps", "Temps"), ("warn", "Warnings")]
+        for k, (key, label) in enumerate(opts):
+            cx = x + (k % 2) * 170
+            cy = y + (k // 2) * 38
+            self.checkbox(cx, cy, label, L[key], lambda key=key: self.toggle_wx(key), font="s")
+        y += 3 * 38 + 6
+        pygame.draw.line(scr, PANEL2, (sr.x + 10, y), (sr.right - 10, y))
+        y += 10
+        # conditions at home
+        c = wx.cond
+        if c and c.get("temp") is not None:
+            r = self.text(f"{c['temp']:.0f}{DEG}", "lb", TEXT, (x, y))
+            text = (wx.now or {}).get("short") or c.get("text") or ""
+            self.text(text, "s", TEXT, (r.right + 12, y + 2), maxw=sr.right - r.right - 28)
+            bits = []
+            if c.get("wind") is not None:
+                bits.append("Calm" if c["wind"] < 1 else
+                            f"{cardinal(c['wind_dir']) if c.get('wind_dir') is not None else ''} {c['wind']:.0f} mph".strip())
+            if c.get("gust") and c.get("wind") is not None and c["gust"] > c["wind"] + 3:
+                bits[-1] += f" G{c['gust']:.0f}"
+            if c.get("pressure") is not None:
+                arrow = {1: f" {UP}", -1: f" {DN}"}.get(wx.pressure_trend(), "")
+                bits.append(f"{c['pressure']:.2f} in{arrow}")
+            if c.get("humidity") is not None:
+                bits.append(f"{c['humidity']:.0f}%")
+            self.text("   ".join(bits), "xs", DIM, (r.right + 12, y + 24), maxw=sr.right - r.right - 28)
+        elif wx.now:
+            self.text(f"{wx.now['temp']}{DEG}  {wx.now['short']}", "m", TEXT, (x, y), maxw=sr.w - 32)
+        else:
+            self.text("Loading conditions" + ELL, "s", DIM, (x, y))
+        y += 50
+        # rain chance, next 8 hours
+        hrs = [h for h in wx.hourly if h["t"] and h["t"] > now - 3600][:8]
+        if hrs:
+            self.text("RAIN CHANCE", "xs", DIM, (x, y))
+            bw = (sr.w - 32) / len(hrs)
+            for i, h in enumerate(hrs):
+                pop = h.get("pop") or 0
+                bx = x + i * bw
+                base = y + 68
+                bh = 34 * pop / 100
+                pygame.draw.rect(scr, PANEL2, (bx + 4, base - 34, bw - 8, 34), border_radius=3)
+                if bh:
+                    pygame.draw.rect(scr, (60, 140, 230), (bx + 4, base - bh, bw - 8, bh), border_radius=3)
+                self.text(f"{pop:.0f}", "xs", TEXT if pop >= 30 else DIM, (bx + bw / 2, base - 36), "midbottom")
+                self.text(time.strftime("%I%p", time.localtime(h["t"])).lstrip("0").lower()[:-1], "xs", DIM,
+                          (bx + bw / 2, base + 2), "midtop")
+            y += 92
+        # alerts for home
+        pygame.draw.line(scr, PANEL2, (sr.x + 10, y), (sr.right - 10, y))
+        y += 8
+        alerts = wx.alerts
+        self.text("ALERTS HERE" if alerts else "NO ALERTS FOR HOME", "xs", DIM, (x, y))
+        y += 20
+        for a in alerts[:3]:
+            warn = "Warning" in a["event"]
+            r = pygame.Rect(sr.x + 10, y, sr.w - 20, 34)
+            pygame.draw.rect(scr, (90, 20, 20) if warn else (80, 60, 10), r, border_radius=6)
+            until = f"  until {time.strftime('%I:%M %p', time.localtime(a['expires'])).lstrip('0')}" if a.get("expires") else ""
+            self.text(a["event"] + until, "s", (255, 255, 255), (r.x + 8, r.centery + 1), "midleft", maxw=r.w - 16)
+            self.hit(r, lambda i=a["id"]: setattr(self, "wx_open", i))
+            y += 40
+        # radar color key
+        if L["radar"]:
+            ky = sr.bottom - 40
+            stops = [((4, 233, 231), ""), ((1, 159, 244), ""), ((2, 253, 2), "Light"), ((1, 197, 1), ""),
+                     ((0, 142, 0), ""), ((253, 248, 2), "Mod"), ((229, 188, 0), ""), ((253, 149, 0), ""),
+                     ((253, 0, 0), "Heavy"), ((212, 0, 0), ""), ((188, 0, 0), ""), ((248, 0, 253), "Hail"),
+                     ((152, 84, 198), "")]
+            kw = (sr.w - 32) / len(stops)
+            self.text("RADAR", "xs", DIM, (x, ky - 18))
+            for i, (col, lab) in enumerate(stops):
+                pygame.draw.rect(scr, col, (x + i * kw, ky, kw + 1, 10))
+                if lab:
+                    self.text(lab, "xs", DIM, (x + i * kw, ky + 13))
 
     # ---------------------------------------------------------- ships view
     def draw_ships(self):
