@@ -4,6 +4,8 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 
 ![Radar view](docs/radar.png)
 
+![Weather tab](docs/weather.png)
+
 | | |
 |---|---|
 | ![List view](docs/list.png) | ![Detail view](docs/detail.png) |
@@ -20,12 +22,14 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 - **FOLLOW**: tap **☆ FOLLOW** on any plane's detail card, or add a tail number (or ICAO hex) on the FOLLOW tab. Followed aircraft are checked worldwide every 30 seconds and starred in gold everywhere. When one is airborne, SkyWatch **auto-tracks** it: the radar jumps to wherever it is and follows it, stepping the map along as it moves, with a gold banner and a **STOP** button. Tracking ends by itself when the plane lands. STOP pauses auto-tracking for every followed plane currently in the air, until each one lands. You can also TRACK one manually from the list or turn auto-track off.
 - **LOGBOOK**: every plane that passes over home is logged to SQLite (`~/.local/share/skywatch/logbook.db`). It shows today's count, types and busiest hour, a 14-day chart, records (closest pass, farthest origin and destination), and your **aircraft types collected**, with a "New type spotted" pop-up the first time a type flies over. Logging pauses while you're tracking or centered somewhere else.
 - **SKY**: a live chart of the sky over home, looking straight up with north at the top. Stars and constellations are at their real positions, plus the sun, the moon with its phase, bright satellites (sunlit ones in white) with the **ISS** in gold, and the planes overhead in red.
+- **WEATHER**: an always-on weather dashboard. Current conditions come from a Weather Underground personal station if you set one up, falling back to the nearest NWS station. It shows temperature and feels-like, humidity, dew point, wind and gusts, pressure with its 3-hour trend, rain today, UV and solar, a 24-hour temperature and rain-chance chart, the 7-day NWS forecast, and the clock, moon, sun, ISS, weather alerts and airport delays.
 - **Quiet-sky screen**: when no planes are in range, the radar turns into a big clock with the NWS forecast, the moon phase, sunrise and sunset, the next ISS pass, weather alerts and FAA airport delays. It switches back as soon as a plane appears. Tap it for the radar.
 - **NWS warnings**: Warnings get a flashing red banner and Watches an orange one; tap for the full text. Advisories show on the quiet-sky screen. Optionally, severe warnings wake the screen from sleep.
 - **ISS passes**: a countdown banner 10 minutes before a pass of 20° or higher (marked *visible* when it'll be sunlit in a dark sky). The ISS is drawn on the radar map when it's in view.
 - **Range** − / + in the top bar: 10 to 100 mi for aircraft, 3 to 35 mi for ships.
 - **Location** button: one-tap presets for home, local airports and bases, 24 major US airports and 18 world hubs, plus "tap the map to move".
 - **Radar / Sat** checkboxes: NOAA NEXRAD precipitation and NASA GOES-East satellite (true color by day, infrared at night), overlaid on the maps.
+- **Ghost ships** (not heard in the last hour) can be shown or hidden on the Ships map from Settings > DISPLAY.
 - **Alerts:** emergency squawks (7500, 7600, 7700) get a red banner until you tap it. A new military aircraft gets an amber banner for 20 seconds and stays highlighted in the lists.
 - **Route sanity check:** route databases match by flight number and are often stale. If the plane's position and heading don't fit the listed route, it shows "Route unverified" instead of a wrong route.
 - **⚙ Settings**, in three pages:
@@ -76,6 +80,8 @@ Defaults are at the top of `skywatch.py`. Put your own values in **`local_config
 | `AUTO_CYCLE_SECONDS` | 0 | e.g. 20 to rotate views when nobody's touching it |
 | `RADAR_FPS`, `SWEEP_DEG_PER_SEC` | 20, 45 | sweep smoothness and speed; lower the FPS if the Pi struggles |
 | `MIL_BANNER_SECONDS` | 20 | how long the military banner shows |
+| `WX_SOURCES` | `["wu", "nws"]` | where current conditions come from, first that answers wins |
+| `WU_STATION`, `WU_API_KEY` | empty | a Weather Underground station ID and API key. Keys are free for PWS owners at wunderground.com/member/api-keys. **Put these in `local_config.py`**, never in the repo |
 | `SHIP_SOURCE` | `openwaters` | set to `aiscatcher` to use your own RTL-SDR AIS receiver (`AISCATCHER_URL`) |
 | `SHIP_BBOX`, `SHIP_CENTER` | Mobile Bay | the area for ships |
 
@@ -103,7 +109,7 @@ Run it on any computer in a window, with fake aircraft:
 pip install pygame requests
 python3 skywatch.py --windowed --demo
 ```
-Keys: `1`–`7` switch views, `-` / `=` change range, `Esc` quits.
+Keys: `1`–`8` switch views, `-` / `=` change range, `Esc` quits.
 
 ## How it draws (and troubleshooting)
 

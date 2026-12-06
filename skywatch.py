@@ -116,6 +116,12 @@ SHIP_MAX_AGE_HOURS = 96                     # older than this = not shown at all
 SHIP_MAP_SHOW_STALE = False                 # stale ships stay in the list but are hidden on the map
 # ===============================================================================
 
+# ---- Weather tab: current conditions, from the first source in this list that answers ----
+WX_SOURCES = ["wu", "nws"]    # "wu" = a Weather Underground station, "nws" = nearest NWS station; "ecowitt" later
+WU_STATION = ""               # e.g. "KALMOBIL99" - set this in local_config.py, not here
+WU_API_KEY = ""               # free for PWS owners: wunderground.com/member/api-keys - local_config.py only!
+WX_CONDITIONS_SECONDS = 150   # how often current conditions refresh (WU allows 1,500 calls a day)
+
 # Personal overrides live in local_config.py next to this file (git-ignored), e.g.
 #   HOME_LAT = 30.1234
 #   HOME_LON = -88.1234
@@ -255,7 +261,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "sleep_min": 0, "quiet": True, "iss": True, "wx_wake": False,
+UI = {"sweep": True, "sleep_min": 0, "quiet": True, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
         "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
@@ -1112,6 +1118,83 @@ def parse_iso(s):
         return None
 
 
+# Current-conditions providers. Each returns a dict in imperial units (any field may be None):
+# temp, feels, humidity, dewpt, wind, gust, wind_dir, pressure, precip_rate, precip_today, uv, solar,
+# label (where it's from), time (epoch of the observation).
+class WUProvider:
+    name = "Weather Underground"
+
+    def available(self):
+        return bool(WU_STATION and WU_API_KEY)
+
+    def fetch(self, session, svc):
+        r = session.get("https://api.weather.com/v2/pws/observations/current",
+                        params={"stationId": WU_STATION, "format": "json", "units": "e",
+                                "numericPrecision": "decimal", "apiKey": WU_API_KEY}, timeout=20)
+        if r.status_code == 204:
+            raise RuntimeError(f"{WU_STATION} hasn't reported in the last hour")
+        r.raise_for_status()
+        o = r.json()["observations"][0]
+        im = o.get("imperial") or {}
+        t = im.get("temp")
+        feels = im.get("heatIndex") if t is not None and t >= 80 else im.get("windChill") if t is not None \
+            and t <= 50 else t
+        return {"temp": t, "feels": feels, "humidity": o.get("humidity"), "dewpt": im.get("dewpt"),
+                "wind": im.get("windSpeed"), "gust": im.get("windGust"), "wind_dir": o.get("winddir"),
+                "pressure": im.get("pressure"), "precip_rate": im.get("precipRate"),
+                "precip_today": im.get("precipTotal"), "uv": o.get("uv"), "solar": o.get("solarRadiation"),
+                "label": f"{o.get('neighborhood') or WU_STATION} ({WU_STATION})",
+                "time": o.get("epoch") or parse_iso(o.get("obsTimeUtc", ""))}
+
+
+class NWSObsProvider:
+    name = "National Weather Service"
+
+    def available(self):
+        return True
+
+    def fetch(self, session, svc):
+        if not svc.nws_station:
+            p = svc._get(f"https://api.weather.gov/points/{HOME_LAT:.4f},{HOME_LON:.4f}").json()["properties"]
+            st = svc._get(p["observationStations"]).json()["features"][0]["properties"]
+            svc.nws_station = (st["stationIdentifier"], st["name"])
+        sid, sname = svc.nws_station
+        pr = svc._get(f"https://api.weather.gov/stations/{sid}/observations/latest").json()["properties"]
+
+        def v(k, conv=lambda x: x):
+            x = (pr.get(k) or {}).get("value")
+            return None if x is None else conv(x)
+        c2f = lambda c: c * 9 / 5 + 32                               # noqa: E731
+        kmh = lambda k: k * 0.621371                                 # noqa: E731
+        t = v("temperature", c2f)
+        feels = v("heatIndex", c2f) or v("windChill", c2f) or t
+        return {"temp": t, "feels": feels, "humidity": v("relativeHumidity"), "dewpt": v("dewpoint", c2f),
+                "wind": v("windSpeed", kmh), "gust": v("windGust", kmh), "wind_dir": v("windDirection"),
+                "pressure": v("barometricPressure", lambda pa: pa / 3386.389),
+                "precip_rate": None, "precip_today": None, "uv": None, "solar": None,
+                "label": f"NWS {sid} {sname}", "time": parse_iso(pr.get("timestamp", "")),
+                "text": pr.get("textDescription")}
+
+
+class EcowittProvider:
+    """Placeholder for an Ecowitt station. Three ways it can feed SkyWatch once it's set up:
+      1. Have the gateway upload to Weather Underground. You then own a PWS and get your own free WU API key,
+         so set WU_STATION / WU_API_KEY and the "wu" provider just works. No code needed.
+      2. Ecowitt's cloud API (api.ecowitt.net, free application + API keys from an ecowitt.net account).
+      3. The gateway's local HTTP API (no internet needed; the Pi must be on the same network as the gateway).
+    """
+    name = "Ecowitt"
+
+    def available(self):
+        return False
+
+    def fetch(self, session, svc):
+        raise RuntimeError("Ecowitt isn't set up yet")
+
+
+WX_PROVIDERS = {"wu": WUProvider(), "nws": NWSObsProvider(), "ecowitt": EcowittProvider()}
+
+
 class WxService(threading.Thread):
     """NWS forecast and alerts for home (api.weather.gov) plus FAA airport delays (nasstatus.faa.gov)."""
 
@@ -1119,16 +1202,20 @@ class WxService(threading.Thread):
         super().__init__(daemon=True)
         self.session = session
         self.forecast, self.now, self.alerts, self.faa = [], None, [], {}
+        self.daily, self.hourly = [], []
+        self.cond, self.cond_error, self.nws_station = None, None, None
+        self.pressure_hist = deque(maxlen=200)
         self.urls = None
         self.wake_request = False
         self._seen_warnings = set()
 
     def run(self):
-        due = {"alerts": 0, "forecast": 0, "faa": 0}
+        due = {"alerts": 0, "forecast": 0, "faa": 0, "conditions": 0}
         while True:
             now = time.time()
             asleep = SLEEPING.is_set()
-            for job, every in (("alerts", 120), ("forecast", 1800), ("faa", 300)):
+            for job, every in (("alerts", 120), ("forecast", 1800), ("faa", 300),
+                               ("conditions", WX_CONDITIONS_SECONDS)):
                 if asleep and not (job == "alerts" and UI["wx_wake"]):
                     continue          # sleeping = no network, except opted-in warning checks
                 if now >= due[job]:
@@ -1150,12 +1237,62 @@ class WxService(threading.Thread):
             p = self._get(f"https://api.weather.gov/points/{HOME_LAT:.4f},{HOME_LON:.4f}").json()["properties"]
             self.urls = (p["forecast"], p["forecastHourly"])
         periods = self._get(self.urls[0]).json()["properties"]["periods"]
+        self.daily = self._days(periods)
+        self.hourly = [{"t": parse_iso(x["startTime"]), "temp": x["temperature"],
+                        "pop": (x.get("probabilityOfPrecipitation") or {}).get("value") or 0,
+                        "short": x["shortForecast"]}
+                       for x in self._get(self.urls[1]).json()["properties"]["periods"][:25]]
         self.forecast = [{"name": x["name"], "temp": x["temperature"], "unit": x["temperatureUnit"],
                           "short": x["shortForecast"], "day": x.get("isDaytime", True),
                           "pop": (x.get("probabilityOfPrecipitation") or {}).get("value")} for x in periods[:4]]
         h = self._get(self.urls[1]).json()["properties"]["periods"][0]
         self.now = {"temp": h["temperature"], "unit": h["temperatureUnit"], "short": h["shortForecast"],
                     "wind": f"{h.get('windDirection', '')} {h.get('windSpeed', '')}".strip()}
+
+    @staticmethod
+    def _days(periods):
+        """Pair NWS day/night periods into [{name, hi, lo, short, pop}]."""
+        days = []
+        for x in periods:
+            pop = (x.get("probabilityOfPrecipitation") or {}).get("value") or 0
+            nm = x["name"]
+            if x.get("isDaytime", True):
+                short = "Today" if nm in ("Today", "This Afternoon", "This Morning") else nm[:3]
+                days.append({"name": short, "hi": x["temperature"], "lo": None, "short": x["shortForecast"],
+                             "pop": pop})
+            elif days and days[-1]["hi"] is not None and days[-1]["lo"] is None:     # that day's night
+                days[-1]["lo"] = x["temperature"]
+                days[-1]["pop"] = max(days[-1]["pop"], pop)
+            else:
+                days.append({"name": "Tonight" if nm in ("Tonight", "Overnight") else nm[:3], "hi": None,
+                             "lo": x["temperature"], "short": x["shortForecast"], "pop": pop})
+        return days[:7]
+
+    def _conditions(self):
+        errors = []
+        for key in WX_SOURCES:
+            prov = WX_PROVIDERS.get(key)
+            if not prov or not prov.available():
+                continue
+            try:
+                c = prov.fetch(self.session, self)
+                c["source"] = prov.name
+                if c.get("pressure"):
+                    self.pressure_hist.append((time.time(), c["pressure"]))
+                self.cond, self.cond_error = c, ("; ".join(errors) or None)   # earlier sources that failed
+                return
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).split(" for url:")[0]
+                errors.append(f"{prov.name}: {msg.replace(WU_API_KEY, '***') if WU_API_KEY else msg}")
+        self.cond_error = "; ".join(errors) or "no conditions source configured"
+
+    def pressure_trend(self):
+        """+1 rising, -1 falling, 0 steady (0.02 inHg over ~3 hours), None if not enough history."""
+        h = [x for x in self.pressure_hist if time.time() - x[0] < 3.5 * 3600]
+        if len(h) < 2 or h[-1][0] - h[0][0] < 1800:
+            return None
+        d = h[-1][1] - h[0][1]
+        return 1 if d > 0.02 else -1 if d < -0.02 else 0
 
     def _alerts(self):
         feats = self._get(f"https://api.weather.gov/alerts/active?point={HOME_LAT:.4f},{HOME_LON:.4f}").json()
@@ -1742,7 +1879,7 @@ class TouchReader(threading.Thread):
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
-VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky"]
+VIEWS = ["radar", "list", "detail", "ships", "follow", "log", "sky", "weather"]
 TAB_LABELS = {"log": "LOGBOOK"}
 
 
@@ -2140,6 +2277,8 @@ class App:
             self.draw_log(content)
         elif self.view == "sky":
             self.draw_sky(content, self.store.snapshot()[0])
+        elif self.view == "weather":
+            self.draw_weather(content)
         else:
             self.draw_detail(planes, content)
 
@@ -2247,7 +2386,8 @@ class App:
             pygame.draw.rect(self.screen, (0, 70, 95) if active else PANEL2, r, border_radius=10)
             if active:
                 pygame.draw.rect(self.screen, ACCENT, r, 2, border_radius=10)
-            self.text(TAB_LABELS.get(v, v.upper()), "mb", TEXT if active else DIM, r.center, "center")
+            self.text(TAB_LABELS.get(v, v.upper()), "mb" if len(VIEWS) <= 7 else "sb", TEXT if active else DIM,
+                      r.center, "center")
             self.hit(r, lambda v=v: setattr(self, "view", v))
 
     def draw_banner(self, alerts, now):
@@ -2942,7 +3082,9 @@ class App:
         y = r.bottom + 40
         wx = self.wx
         if wx.now:
-            self.text(f"{wx.now['temp']}{DEG}{wx.now['unit']}", "xl", TEXT, (x, y))
+            c = wx.cond
+            temp = f"{c['temp']:.0f}" if c and c.get("temp") is not None else wx.now["temp"]
+            self.text(f"{temp}{DEG}{wx.now['unit']}", "xl", TEXT, (x, y))
             self.text(wx.now["short"], "m", TEXT, (x + 130, y + 4), maxw=440)
             self.text(f"Wind {wx.now['wind']}", "s", DIM, (x + 130, y + 30), maxw=440)
             y += 66
@@ -2963,14 +3105,21 @@ class App:
 
         rx, rw = 650, SCREEN_W - 650 - 24
         pygame.draw.line(scr, PANEL2, (rx - 22, area.y + 14), (rx - 22, area.bottom - 14), 2)
+        self.draw_astro_panel(rx, area.y + 20, rw, area)
+        self.text(f"No aircraft within {RANGE_MI} mi. Tap for the radar", "xs", (90, 100, 115),
+                  (SCREEN_W // 2, area.bottom - 6), "midbottom")
+
+    def draw_astro_panel(self, rx, y, rw, area):
+        """Moon, sun, ISS, weather alerts and airport delays, stacked from y."""
+        scr, wx, now = self.screen, self.wx, time.time()
         ph, illum, name = moon_phase(now)
-        draw_moon(scr, (rx + 52, area.y + 66), 46, ph)
-        self.text(name, "mb", TEXT, (rx + 116, area.y + 36))
-        self.text(f"{illum * 100:.0f}% lit", "s", DIM, (rx + 116, area.y + 66))
+        draw_moon(scr, (rx + 40, y + 40), 36, ph)
+        self.text(name, "mb", TEXT, (rx + 92, y + 14), maxw=rw - 92)
+        self.text(f"{illum * 100:.0f}% lit", "s", DIM, (rx + 92, y + 42))
         rise, sett = sun_events(HOME_LAT, HOME_LON, now)
         sun_txt = (f"Sunrise {fmt_clock(rise)}" if rise else "") + (f"   Sunset {fmt_clock(sett)}" if sett else "")
-        self.text(sun_txt, "s", DIM, (rx, area.y + 126))
-        y = area.y + 160
+        self.text(sun_txt, "s", DIM, (rx, y + 90), maxw=rw)
+        y += 124
         iss = self.iss_summary()
         if iss:
             self.text("ISS", "xsb", DIM, (rx, y))
@@ -2992,11 +3141,118 @@ class App:
             self.text("AIRPORT DELAYS", "xsb", DIM, (rx, y))
             y += 18
             for k, v in delays:
+                if y > area.bottom - 30:
+                    break
                 self.text(k, "sb", (255, 190, 110), (rx, y))
                 self.text(v[0], "s", (255, 190, 110), (rx + 52, y + 1), maxw=rw - 52)
                 y += 22
-        self.text(f"No aircraft within {RANGE_MI} mi. Tap for the radar", "xs", (90, 100, 115),
-                  (SCREEN_W // 2, area.bottom - 6), "midbottom")
+        return y
+
+    def draw_weather(self, area):
+        """Full weather dashboard: station conditions, 24-hour chart, 7-day forecast, sky panel."""
+        scr, wx, now = self.screen, self.wx, time.time()
+        x, w = 24, 616
+        c = wx.cond
+        y = area.y + 6
+        if c and c.get("temp") is not None:
+            r = self.text(f"{c['temp']:.0f}{DEG}", "huge", TEXT, (x - 4, y - 6))
+            tx = r.right + 18
+            text = (wx.now or {}).get("short") or c.get("text") or ""
+            self.text(text, "lb", TEXT, (tx, y + 16), maxw=x + w - tx)
+            if c.get("feels") is not None and abs(c["feels"] - c["temp"]) >= 1:
+                self.text(f"Feels like {c['feels']:.0f}{DEG}", "m", DIM, (tx, y + 54))
+            age = f"{fmt_age(now - c['time'])}" if c.get("time") else ""
+            self.text(f"{c['label']}  {age}", "xs", (110, 125, 145), (tx, y + 86), maxw=x + w - tx)
+            if wx.cond_error:
+                self.text("(fallback source)", "xs", MIL, (tx, y + 104))
+        elif wx.now:
+            r = self.text(f"{wx.now['temp']}{DEG}", "huge", TEXT, (x - 4, y - 6))
+            self.text(wx.now["short"], "lb", TEXT, (r.right + 18, y + 16), maxw=x + w - r.right - 18)
+            self.text("NWS forecast (no station reading yet)", "xs", DIM, (r.right + 18, y + 86))
+        else:
+            self.text("Loading weather" + ELL, "lb", DIM, (x, y + 40))
+            r = pygame.Rect(x, y, 10, 130)
+        # tiles
+        ty = area.y + 146
+        tiles = []
+        if c:
+            def f(v, fmt):
+                return fmt.format(v) if v is not None else "-"
+            wind = "Calm" if c.get("wind") is not None and c["wind"] < 1 else \
+                (f"{cardinal(c['wind_dir'])} {c['wind']:.0f}" if c.get("wind") is not None and c.get("wind_dir")
+                 is not None else f(c.get("wind"), "{:.0f}"))
+            if c.get("gust") and c.get("wind") is not None and c["gust"] > c["wind"] + 3:
+                wind += f" G{c['gust']:.0f}"
+            trend = wx.pressure_trend()
+            arrow = {1: f" {UP}", -1: f" {DN}", 0: "", None: ""}[trend]
+            tiles = [("HUMIDITY", f(c.get("humidity"), "{:.0f}%")), ("DEW POINT", f(c.get("dewpt"), "{:.0f}" + DEG)),
+                     ("WIND MPH", wind), ("PRESSURE", f(c.get("pressure"), "{:.2f}") + arrow),
+                     ("RAIN TODAY", f(c.get("precip_today"), '{:.2f}"')),
+                     ("UV / SOLAR", f"{f(c.get('uv'), '{:.0f}')} / {f(c.get('solar'), '{:.0f}')}")
+                     if c.get("uv") is not None or c.get("solar") is not None
+                     else ("RAIN RATE", f(c.get("precip_rate"), '{:.2f}"/h'))]
+            if c.get("precip_today") is None and c.get("precip_rate") is None:     # e.g. NWS stations
+                tiles[4:] = [("GUSTS MPH", f(c.get("gust"), "{:.0f}") if c.get("gust") else "None"),
+                             ("UPDATED", fmt_age(now - c["time"]) if c.get("time") else "-")]
+        tw = (w - 5 * 8) / 6
+        for i, (k, v) in enumerate(tiles):
+            rr_ = pygame.Rect(x + i * (tw + 8), ty, tw, 58)
+            pygame.draw.rect(scr, PANEL, rr_, border_radius=8)
+            self.text(k, "xs", DIM, (rr_.x + 8, rr_.y + 6), maxw=tw - 12)
+            self.text(v, "sb", TEXT, (rr_.x + 8, rr_.y + 28), maxw=tw - 12)
+        # 24-hour chart
+        cy0, ch = ty + 72, 116
+        hrs = [h for h in wx.hourly if h["t"] and h["t"] > now - 3600][:24]
+        if len(hrs) > 2:
+            temps = [h["temp"] for h in hrs]
+            lo, hi = min(temps), max(temps)
+            span = max(4, hi - lo)
+            px = lambda i: x + 14 + i * (w - 28) / (len(hrs) - 1)                       # noqa: E731
+            py = lambda t: cy0 + 22 + (ch - 46) * (1 - (t - lo) / span)              # noqa: E731
+            pygame.draw.rect(scr, PANEL, (x, cy0, w, ch), border_radius=8)
+            for i, h in enumerate(hrs):
+                if h["pop"]:
+                    bh = (ch - 24) * h["pop"] / 100
+                    pygame.draw.rect(scr, (30, 70, 120), (px(i) - 6, cy0 + ch - 18 - bh, 12, bh))
+            pts = [(px(i), py(t)) for i, t in enumerate(temps)]
+            pygame.draw.lines(scr, (255, 200, 110), False, pts, 3)
+            for i, h in enumerate(hrs):
+                if i % 3 == 0:
+                    pygame.draw.circle(scr, (255, 200, 110), (int(pts[i][0]), int(pts[i][1])), 4)
+                    self.text(f"{h['temp']}{DEG}", "xsb", TEXT, (pts[i][0], pts[i][1] - 18), "center")
+                    hr = time.localtime(h["t"]).tm_hour
+                    self.text(f"{(hr % 12) or 12}{'a' if hr < 12 else 'p'}", "xs", DIM,
+                              (pts[i][0], cy0 + ch - 9), "center")
+            self.text("NEXT 24 HOURS", "xs", DIM, (x + 10, cy0 + 4))
+            self.text("rain chance", "xs", (70, 120, 170), (x + w - 10, cy0 + 4), "topright")
+        # 7-day forecast
+        dy = cy0 + ch + 10
+        days = wx.daily[:7]
+        if days:
+            dw = (w - 6 * 6) / 7
+            for i, d in enumerate(days):
+                rr_ = pygame.Rect(x + i * (dw + 6), dy, dw, area.bottom - dy - 6)
+                pygame.draw.rect(scr, PANEL, rr_, border_radius=8)
+                self.text(d["name"], "sb", TEXT, (rr_.centerx, rr_.y + 6), "midtop")
+                if d["hi"] is not None:
+                    self.text(f"{d['hi']}{DEG}", "mb", (255, 210, 140), (rr_.centerx, rr_.y + 30), "midtop")
+                    if d["lo"] is not None:
+                        self.text(f"{d['lo']}{DEG}", "s", (160, 190, 255), (rr_.centerx, rr_.y + 56), "midtop")
+                elif d["lo"] is not None:                  # tonight only has a low
+                    self.text(f"{d['lo']}{DEG}", "mb", (160, 190, 255), (rr_.centerx, rr_.y + 30), "midtop")
+                    self.text("low", "xs", DIM, (rr_.centerx, rr_.y + 58), "midtop")
+                if d["pop"]:
+                    self.text(f"{d['pop']}%", "xs", ACCENT, (rr_.centerx, rr_.y + 78), "midtop")
+                lines = self.wrap(d["short"], "xs", dw - 8)[:2]
+                for j, ln in enumerate(lines):
+                    self.text(ln, "xs", DIM, (rr_.centerx, rr_.bottom - 36 + j * 15), "midtop")
+        # right column: clock + sky panel
+        rx, rw = 664, SCREEN_W - 664 - 20
+        pygame.draw.line(scr, PANEL2, (rx - 14, area.y + 14), (rx - 14, area.bottom - 14), 2)
+        r = self.text(time.strftime("%I:%M").lstrip("0"), "xxl", TEXT, (rx, area.y + 2))
+        self.text(time.strftime("%p"), "mb", DIM, (r.right + 8, r.bottom - 30))
+        self.text(time.strftime("%A, %b %d").replace(" 0", " "), "m", DIM, (rx, r.bottom))
+        self.draw_astro_panel(rx, r.bottom + 30, rw, area)
 
     def draw_progress(self, prog, x, y, w):
         """Progress bar origin -> destination with miles to go and ETA. Returns the next y."""
@@ -3151,7 +3407,7 @@ class App:
         self.hit(rr, "ship-recenter")     # empty map tap; ship taps registered below win
         sel = self.ship_sel
         for q in sorted(ships, key=lambda q: (not q["stale"], q["mmsi"] == sel)):   # live + selected on top
-            if q["stale"] and not SHIP_MAP_SHOW_STALE and q["mmsi"] != sel:
+            if q["stale"] and not UI["ghost_ships"] and q["mmsi"] != sel:
                 continue                    # a ghost you tapped in the list still shows where it was last heard
             x, y = m.project(q["lat"], q["lon"])
             if not rr.inflate(40, 40).collidepoint(x, y):
@@ -3427,7 +3683,8 @@ class App:
         for key, label in (("sweep", "Radar sweep"),
                            ("quiet", "Clock & forecast screen when the sky is empty"),
                            ("iss", "ISS pass countdown banner"),
-                           ("wx_wake", "Severe weather warnings wake it from sleep")):
+                           ("wx_wake", "Severe weather warnings wake it from sleep"),
+                           ("ghost_ships", "Show ghost ships (not heard in the last hour)")):
             self.checkbox(x, y, label, UI[key], lambda k=key: self.toggle(UI, k), font="m", maxw=560)
             y += 46
         rx, rw = 650, SCREEN_W - 650 - 24
@@ -3783,7 +4040,7 @@ class App:
                     if self.asleep:
                         self.wake()
                         continue
-                    if e.unicode and e.unicode in "1234567"[:len(VIEWS)]:
+                    if e.unicode and e.unicode in "123456789"[:len(VIEWS)]:
                         self.view = VIEWS[int(e.unicode) - 1]
                     if e.key in (pygame.K_RIGHT, pygame.K_LEFT):
                         step = 1 if e.key == pygame.K_RIGHT else -1
