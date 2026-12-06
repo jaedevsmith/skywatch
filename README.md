@@ -20,7 +20,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 - **Radar / Sat** checkboxes: NOAA NEXRAD precipitation and NASA GOES-East satellite (true color by day, infrared at night), overlaid on the maps.
 - **Alerts:** emergency squawks (7500, 7600, 7700) get a red banner until you tap it. A new military aircraft gets an amber banner for 20 seconds and stays highlighted in the lists.
 - **Route sanity check:** route databases match by flight number and are often stale. If the plane's position and heading don't fit the listed route, it shows "Route unverified" instead of a wrong route.
-- **⚙ System screen:** WiFi scan and connect with an on-screen keyboard, device info, and Restart app / Reboot / Shut down. Each of those three needs a second tap to confirm.
+- **⚙ System screen:** WiFi scan and connect with an on-screen keyboard, device info, a **Radar sweep** on/off checkbox (off also lowers CPU use), and Restart app / Reboot / Shut down. Each of those three needs a second tap to confirm.
 - Range, location and overlay choices are remembered across reboots (`~/.config/skywatch/settings.json`).
 
 ## Hardware

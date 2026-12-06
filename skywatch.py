@@ -243,6 +243,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
+UI = {"sweep": True}          # display options from the System screen
 FEED_WAKE = threading.Event()     # set to make the feed refetch right away
 
 
@@ -257,6 +258,7 @@ def load_settings():
         RANGE_MI = d["range"]
     for k in WX:
         WX[k] = bool(d.get("wx_" + k, False))
+    UI["sweep"] = bool(d.get("sweep", True))
     if d.get("name") and d["name"] != HOME_NAME \
             and isinstance(d.get("lat"), (int, float)) and isinstance(d.get("lon"), (int, float)):
         CENTER.update(lat=d["lat"], lon=d["lon"], name=d["name"])
@@ -266,7 +268,8 @@ def save_settings():
     try:
         os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
         with open(SETTINGS_FILE, "w") as f:
-            json.dump({"range": RANGE_MI, **CENTER, **{"wx_" + k: v for k, v in WX.items()}}, f)
+            json.dump({"range": RANGE_MI, **CENTER, **{"wx_" + k: v for k, v in WX.items()},
+                       "sweep": UI["sweep"]}, f)
     except OSError as e:
         print("couldn't save settings:", e)
 
@@ -1152,6 +1155,10 @@ class App:
                                           range_mi=self.ship_range)
         return m
 
+    def toggle_sweep(self):
+        UI["sweep"] = not UI["sweep"]
+        save_settings()
+
     def toggle_wx(self, key):
         WX[key] = not WX[key]
         save_settings()
@@ -1413,7 +1420,8 @@ class App:
         pygame.draw.line(scr, (30, 48, 64), (cx - self.radius, cy), (cx + self.radius, cy))
         pygame.draw.line(scr, (30, 48, 64), (cx, cy - self.radius), (cx, cy + self.radius))
         self.text("N", "sb", GRID, (cx, cy - self.radius - 2), "midbottom")
-        self.draw_sweep(cx, cy)
+        if UI["sweep"]:
+            self.draw_sweep(cx, cy)
 
         sel = self.selected
         for p in reversed(planes):            # closest drawn last = on top
@@ -1840,6 +1848,18 @@ class App:
             self.text(k, "xs", DIM, (rx, yy))
             self.text(v, "sb", TEXT, (rx, yy + 16), maxw=rw)
             yy += 44
+
+        # display options
+        self.text("DISPLAY", "sb", DIM, (rx, yy + 6))
+        cb = pygame.Rect(rx, yy + 36, 26, 26)
+        on = UI["sweep"]
+        pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, cb, border_radius=5)
+        pygame.draw.rect(scr, ACCENT if on else GRID, cb, 2, border_radius=5)
+        if on:
+            pygame.draw.lines(scr, (255, 255, 255), False,
+                              [(cb.x + 5, cb.y + 13), (cb.x + 11, cb.y + 19), (cb.x + 21, cb.y + 7)], 3)
+        lr = self.text("Radar sweep", "mb", TEXT if on else DIM, (cb.right + 10, cb.centery + 1), "midleft")
+        self.hit(pygame.Rect(rx - 6, cb.y - 8, lr.right - rx + 16, cb.h + 16), self.toggle_sweep)
         c = sy["confirm"] if sy["confirm"] and time.time() - sy["confirm"][1] < 4 else None
         btns = [("restart", "RESTART APP", PANEL2, ACCENT), ("reboot", "REBOOT", PANEL2, MIL),
                 ("poweroff", "SHUT DOWN", (90, 20, 20), (255, 150, 150))]
@@ -2111,7 +2131,7 @@ class App:
                 if self.screen is not self.display:
                     pygame.transform.smoothscale(self.screen, self.display.get_size(), self.display)
                 pygame.display.flip()
-            clock.tick(RADAR_FPS if self.view == "radar" else 10)
+            clock.tick(RADAR_FPS if self.view == "radar" and UI["sweep"] else 10)
 
             if self.args.screenshot and time.time() - start > self.args.shot_delay:
                 pygame.image.save(self.screen, self.args.screenshot)
