@@ -1,0 +1,17 @@
+[Unit]
+Description=SkyWatch aircraft tracker display
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+
+[Service]
+User=__USER__
+WorkingDirectory=__DIR__
+Environment=PYTHONUNBUFFERED=1
+# Hide the blinking text cursor so it doesn't flicker through the picture (runs as root).
+ExecStartPre=+/bin/sh -c 'echo 0 > /sys/class/graphics/fbcon/cursor_blink; setterm --cursor off > /dev/tty1 2>/dev/null; true'
+ExecStart=/usr/bin/python3 __DIR__/skywatch.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
