@@ -152,6 +152,8 @@ SAT_MAP_CREDIT = "Imagery: Esri, Maxar, Earthstar Geographics"
 MAP_CREDIT = "Map: Esri, HERE, Garmin, OpenStreetMap contributors"
 # Weather overlays (toggled with the Radar / Sat checkboxes in the top bar)
 WX_RADAR_URL = "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
+RADAR_LOOP_MINUTES = list(range(45, 0, -5))   # past frames for the animated loop (+ the live one = 10)
+RADAR_LOOP_FRAME_S, RADAR_LOOP_HOLD_S = 0.45, 1.8
 WX_SAT_URL = ("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/GOES-East_ABI_GeoColor/default/default/"
               "GoogleMapsCompatible_Level7/{z}/{y}/{x}.png")
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
@@ -268,7 +270,7 @@ def alt_text_color(p):
 
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
-WX = {"radar": False, "sat": False}
+WX = {"radar": False, "sat": False, "loop": False}
 UI = {"sweep": True, "rings": True, "radar_ships": True, "basemap": "dark", "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
@@ -1482,6 +1484,9 @@ class Weather(threading.Thread):
         "sat": (WX_SAT_URL, 7, 600, 0, None),
         "labels": (TILE_LAYERS[1][2], 16, 7 * 86400, 0, "labels"),
     }
+    for _m in RADAR_LOOP_MINUTES:      # IEM keeps 5-minute-old composites as separate layers
+        KINDS[f"radar-m{_m:02d}"] = (WX_RADAR_URL.replace("nexrad-n0q-900913", f"nexrad-n0q-900913-m{_m:02d}m"),
+                                    10, 300, -1, None)
 
     def __init__(self, session):
         super().__init__(daemon=True)
@@ -1561,7 +1566,7 @@ class Weather(threading.Thread):
         surf = pygame.transform.smoothscale(big.subsurface(crop), (w, h))
         if kind == "sat":
             surf.fill((165, 165, 165), special_flags=pygame.BLEND_RGB_MULT)   # dim so icons/text pop
-        elif kind == "radar":
+        elif kind.startswith("radar"):
             surf.set_alpha(225)
         return surf
 
@@ -2145,7 +2150,39 @@ class App:
 
     def toggle_wx(self, key):
         WX[key] = not WX[key]
+        if key == "loop" and WX["loop"]:
+            WX["radar"] = True             # the loop is the radar, animated
+        if key == "radar" and not WX["radar"]:
+            WX["loop"] = False
         save_settings()
+
+    def draw_radar_loop(self, layer, rr):
+        """Last ~45 minutes of NEXRAD, 5 minutes a frame, holding on the live one."""
+        scr = self.screen
+        frames = [(f"-{m} min", self.weather.get(f"radar-m{m:02d}", layer)) for m in RADAR_LOOP_MINUTES]
+        frames.append(("Now", self.weather.get("radar", layer)))
+        ready = [(i, lab, f) for i, (lab, f) in enumerate(frames) if f is not None]
+        if not ready:
+            return False
+        n = len(frames)
+        cycle = n * RADAR_LOOP_FRAME_S + RADAR_LOOP_HOLD_S
+        t = time.time() % cycle
+        want = min(n - 1, int(t / RADAR_LOOP_FRAME_S))
+        i, lab, f = max((r for r in ready if r[0] <= want), default=ready[0], key=lambda r: r[0])
+        scr.blit(f, rr.topleft)
+        # time strip: ticks for each frame, the current one lit
+        x0, y0 = rr.x + 10, rr.bottom - 30
+        box = pygame.Rect(x0 - 6, y0 - 8, n * 12 + 90, 26)
+        sh = pygame.Surface(box.size, pygame.SRCALPHA)
+        sh.fill((0, 0, 0, 150))
+        scr.blit(sh, box.topleft)
+        loaded = {r[0] for r in ready}
+        for k in range(n):
+            col = ACCENT if k == i else ((120, 130, 145) if k in loaded else (55, 62, 72))
+            pygame.draw.rect(scr, col, (x0 + k * 12, y0 + (0 if k == i else 3), 8, 10 if k == i else 4))
+        txt = lab if len(ready) == n else f"{lab}  ({len(ready)}/{n})"
+        self.text(txt, "xs", TEXT, (x0 + n * 12 + 6, y0 + 5), "midleft")
+        return True
 
     def draw_wx(self, layer, rr):
         """Satellite under, radar over, labels back on top of the satellite. Call with clip set to rr."""
@@ -2160,7 +2197,10 @@ class App:
                     scr.blit(lab, rr.topleft)
             else:
                 waiting.append("satellite")
-        if WX["radar"]:
+        if WX["radar"] and WX["loop"]:
+            if not self.draw_radar_loop(layer, rr):
+                waiting.append("radar loop")
+        elif WX["radar"]:
             rad = self.weather.get("radar", layer)
             if rad:
                 scr.blit(rad, rr.topleft)
@@ -2462,19 +2502,19 @@ class App:
         x = self.text("SKYWATCH", "mb", ACCENT, (14, 22), "midleft").right
         # location chip -> places screen
         name = CENTER["name"]
-        tw = min(self.f["s"].size(name)[0], 120)
+        tw = min(self.f["s"].size(name)[0], 90)
         chip = pygame.Rect(x + 10, 6, tw + 40, 32)
         active = self.view == "places"
         pygame.draw.rect(scr, (0, 70, 95) if active else PANEL2, chip, border_radius=8)
         pygame.draw.rect(scr, ACCENT if active else GRID, chip, 1, border_radius=8)
-        self.text(name, "s", TEXT, (chip.x + 10, chip.centery + 1), "midleft", maxw=120)
+        self.text(name, "s", TEXT, (chip.x + 10, chip.centery + 1), "midleft", maxw=90)
         ax, ay = chip.right - 15, chip.centery
         pygame.draw.polygon(scr, ACCENT, [(ax - 6, ay - 3), (ax + 6, ay - 3), (ax, ay + 4)])
         self.hit(chip.inflate(0, 8), lambda: setattr(self, "view", "places"))
 
         # weather checkboxes
         bx = chip.right + 16
-        for key, label in (("radar", "Radar"), ("sat", "Sat")):
+        for key, label in (("radar", "Radar"), ("loop", "Loop"), ("sat", "Sat")):
             box = pygame.Rect(bx, 12, 20, 20)
             on = WX[key]
             pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, box, border_radius=4)
@@ -2484,7 +2524,7 @@ class App:
                                   [(box.x + 4, box.y + 10), (box.x + 8, box.y + 15), (box.x + 16, box.y + 5)], 3)
             lr = self.text(label, "s", TEXT if on else DIM, (box.right + 6, box.centery + 1), "midleft")
             self.hit(pygame.Rect(box.x - 6, 2, lr.right - box.x + 12, 40), lambda k=key: self.toggle_wx(k))
-            bx = lr.right + 14
+            bx = lr.right + 12
 
         if self.view == "ships":
             steps, cur = SHIP_RANGE_STEPS, self.ship_range
