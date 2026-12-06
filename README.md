@@ -96,3 +96,7 @@ Keys: `1`–`4` switch views, `-` / `=` change range, `Esc` quits.
 - **Touch does nothing:** check `lsusb` for the touch controller. If it isn't listed, use a data USB cable or the display's other micro-USB port.
 - **Logs:** `journalctl -u skywatch -f`. The first lines report the framebuffer and the touchscreen it found.
 - **Using your own ADS-B receiver:** run readsb or tar1090, and add `("local", "http://localhost/tar1090/data/aircraft.json")` to the top of `SOURCES`.
+
+## License
+
+Public domain via [the Unlicense](LICENSE): use it, change it, sell it, no attribution needed. The data sources and map tiles have their own terms; see [Data sources](#data-sources).
