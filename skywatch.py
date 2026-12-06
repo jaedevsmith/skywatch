@@ -81,6 +81,8 @@ WORLD_AIRPORTS = [
     ("GRU  Sao Paulo", -23.4356, -46.4731), ("NAS  Nassau", 25.0390, -77.4662),
 ]
 
+FOLLOW_POLL_SECONDS = 30      # how often the follow list is checked worldwide
+TRACK_LOST_MINUTES = 20       # stop tracking if the plane hasn't been heard from this long
 MIL_BANNER_SECONDS = 20       # military banner shows this long when a new military plane appears
                               # (emergency squawk banners stay until you tap them)
 MAX_ALT_FT = 40000            # hide anything above this altitude
@@ -244,6 +246,21 @@ def alt_text_color(p):
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
 UI = {"sweep": True}          # display options from the System screen
+FOLLOW = {"list": [], "auto": True}   # followed aircraft: [{"reg": "N942DZ", "hex": "ad14f9"}]
+TRACK_SAVED = {}              # the user's real center while tracking moves the map around
+STAR = "\u2605" if HAVE_DEJAVU else "*"
+STAR_OPEN = "\u2606" if HAVE_DEJAVU else "+"
+GOLD = (255, 200, 40)
+
+
+def follow_key(e):
+    return (e.get("reg") or e.get("hex") or "").upper()
+
+
+def is_followed_raw(reg, hx):
+    reg, hx = (reg or "").upper(), (hx or "").lower()
+    return any((reg and (e.get("reg") or "").upper() == reg) or (hx and (e.get("hex") or "").lower() == hx)
+               for e in FOLLOW["list"])
 FEED_WAKE = threading.Event()     # set to make the feed refetch right away
 
 
@@ -259,6 +276,8 @@ def load_settings():
     for k in WX:
         WX[k] = bool(d.get("wx_" + k, False))
     UI["sweep"] = bool(d.get("sweep", True))
+    FOLLOW["list"] = [e for e in d.get("follow", []) if isinstance(e, dict) and (e.get("reg") or e.get("hex"))]
+    FOLLOW["auto"] = bool(d.get("follow_auto", True))
     if d.get("name") and d["name"] != HOME_NAME \
             and isinstance(d.get("lat"), (int, float)) and isinstance(d.get("lon"), (int, float)):
         CENTER.update(lat=d["lat"], lon=d["lon"], name=d["name"])
@@ -268,8 +287,8 @@ def save_settings():
     try:
         os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
         with open(SETTINGS_FILE, "w") as f:
-            json.dump({"range": RANGE_MI, **CENTER, **{"wx_" + k: v for k, v in WX.items()},
-                       "sweep": UI["sweep"]}, f)
+            json.dump({"range": RANGE_MI, **(TRACK_SAVED or CENTER), **{"wx_" + k: v for k, v in WX.items()},
+                       "sweep": UI["sweep"], "follow": FOLLOW["list"], "follow_auto": FOLLOW["auto"]}, f)
     except OSError as e:
         print("couldn't save settings:", e)
 
@@ -326,7 +345,8 @@ def normalize(a):
         alt = a.get("alt_geom")
     if ground and not SHOW_GROUND:
         return None
-    if not ground and alt is not None and (alt > MAX_ALT_FT or alt < MIN_ALT_FT):
+    if not ground and alt is not None and (alt > MAX_ALT_FT or alt < MIN_ALT_FT) \
+            and not is_followed_raw(a.get("r"), a.get("hex")):
         return None
     dist = haversine_mi(CENTER["lat"], CENTER["lon"], lat, lon)
     if dist > RANGE_MI:
@@ -644,6 +664,51 @@ class DemoFeed(threading.Thread):
             self.store.update([dict(a) for a in self.ac], "demo")
             time.sleep(dt)
 
+
+
+# ------------------------------------------------------------------ follow list watcher
+class FollowWatcher(threading.Thread):
+    """Checks every followed aircraft worldwide (adsb.lol by registration or hex)."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.session = session
+        self.status = {}     # key -> {"checked", "ac", "airborne", "last_air"}
+
+    def check(self, e):
+        kind, val = ("reg", e["reg"]) if e.get("reg") else ("hex", e["hex"])
+        r = self.session.get(f"https://api.adsb.lol/v2/{kind}/{val}", timeout=15)
+        r.raise_for_status()
+        acs = [a for a in r.json().get("ac") or [] if a.get("lat") is not None]
+        air = next((a for a in acs if a.get("alt_baro") != "ground"), None)
+        k = follow_key(e)
+        prev = self.status.get(k, {})
+        self.status[k] = {"checked": time.time(), "ac": air or (acs[0] if acs else None), "airborne": bool(air),
+                          "last_air": time.time() if air else prev.get("last_air")}
+        if air and not e.get("hex"):
+            e["hex"] = air.get("hex", "").lower()      # learn the hex for matching in the local feed
+
+    def run(self):
+        while True:
+            entries = list(FOLLOW["list"])
+            if not entries:
+                time.sleep(3)
+                continue
+            for e in entries:
+                try:
+                    self.check(e)
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(max(2.0, FOLLOW_POLL_SECONDS / len(entries)))
+
+    def check_now(self, e):
+        threading.Thread(target=lambda: self._safe(e), daemon=True).start()
+
+    def _safe(self, e):
+        try:
+            self.check(e)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ------------------------------------------------------------------ weather overlays
@@ -1050,7 +1115,7 @@ class TouchReader(threading.Thread):
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
-VIEWS = ["radar", "list", "detail", "ships"]
+VIEWS = ["radar", "list", "detail", "ships", "follow"]
 
 
 class App:
@@ -1099,6 +1164,13 @@ class App:
         self.shipfeed.start()
         self.weather = Weather(session)
         self.weather.start()
+        self.follow = FollowWatcher(session)
+        self.follow.start()
+        self.track = None
+        self.track_dismissed = {}
+        self.toast = None
+        self.follow_page = 0
+        self.follow_confirm = None
         self.alert_first, self.alert_dismissed = {}, set()
         self.place_group, self.place_page = 0, 0
         self.sys = {"networks": [], "status": "", "msg": "", "busy": False, "scanned": 0, "confirm": None,
@@ -1201,12 +1273,16 @@ class App:
             set_range(RANGE_STEPS[j])
 
     def go_place(self, name, lat, lon):
+        if self.track:
+            self.stop_track(manual=True, quiet=True)
         set_center(lat, lon, name)
         self.selected = None
         self.move_mode = False
         self.view = "radar"
 
     def recenter_at(self, pos):
+        if self.track:
+            self.stop_track(manual=True, quiet=True)
         lat, lon = self.map.unproject(*pos)
         set_center(lat, lon, f"{lat:.3f}, {lon:.3f}")
         self.selected = None
@@ -1266,7 +1342,9 @@ class App:
         content = pygame.Rect(0, self.TOP_H, SCREEN_W, SCREEN_H - self.TOP_H - self.TAB_H)
         if self.view != "radar":
             self.move_mode = False
-        if alerts and self.view not in ("radar", "places", "ships", "system", "keyboard"):
+        track_banner = self.track and self.view in ("radar", "list", "detail")
+        if (alerts or track_banner) and self.view not in ("radar", "places", "ships", "system", "keyboard",
+                                                          "follow"):
             content.y += self.BANNER_H
             content.h -= self.BANNER_H
 
@@ -1282,15 +1360,20 @@ class App:
             self.draw_system(content)
         elif self.view == "keyboard":
             self.draw_keyboard(content)
+        elif self.view == "follow":
+            self.draw_follow(content)
         else:
             self.draw_detail(planes, content)
 
         if self.move_mode:
             self.draw_move_banner()
-        elif alerts and self.view not in ("places", "ships", "system", "keyboard"):
+        elif track_banner:
+            self.draw_track_banner(planes, self.radar_rect.w if self.view == "radar" else SCREEN_W)
+        elif alerts and self.view not in ("places", "ships", "system", "keyboard", "follow"):
             self.draw_banner(alerts, now)
         self.draw_top(planes, source, last_ok, error, now)
         self.draw_tabs()
+        self.draw_toast()
         if self.sys["power"]:
             self.screen.fill((0, 0, 0))
             self.text(self.sys["power"], "lb", TEXT, (SCREEN_W // 2, SCREEN_H // 2 - 20), "center")
@@ -1441,7 +1524,9 @@ class App:
             pygame.draw.polygon(scr, (0, 0, 0), poly, 1)
             if p["hex"] == sel:
                 pygame.draw.circle(scr, (255, 255, 255), (int(x), int(y)), 22, 2)
-            self.text(label_of(p), "xs", TEXT, (x + 17, y - 15))
+            lb = self.text(label_of(p), "xs", GOLD if self.followed(p) else TEXT, (x + 17, y - 15))
+            if self.followed(p):
+                self.text(STAR, "xs", GOLD, (lb.right + 3, lb.y))
             self.text(fmt_alt(p, short=True), "xs", alt_text_color(p), (x + 17, y + 1))
             if not self.move_mode:
                 self.hit((x - 24, y - 24, 48, 48), lambda p=p: self.select(p))
@@ -1473,7 +1558,8 @@ class App:
                 pygame.draw.rect(scr, ACCENT, r, 2, border_radius=8)
             pygame.draw.rect(scr, alt_color(p), (r.x, r.y + 8, 5, r.h - 16), border_radius=2)
             name_col = EMERG if p["emerg"] else (MIL if p["mil"] else TEXT)
-            self.text(label_of(p), "mb", name_col, (r.x + 14, r.y + 6), maxw=150)
+            self.text((STAR + " " if self.followed(p) else "") + label_of(p), "mb",
+                      GOLD if self.followed(p) and not p["emerg"] else name_col, (r.x + 14, r.y + 6), maxw=150)
             self.text(self.route_codes(p), "sb", ACCENT, (r.right - 10, r.y + 8), "topright")
             info = f"{p['type'] or '?'}  {fmt_alt(p, True)}  {p['dist']:.1f} mi {cardinal(p['brg'])}"
             self.text(info, "s", DIM, (r.x + 14, r.y + 35), maxw=r.w - 24)
@@ -1504,7 +1590,8 @@ class App:
             pygame.draw.rect(scr, col, (r.x + 2, r.y + 8, 5, r.h - 16), border_radius=2)
             name_col = EMERG if p["emerg"] else (MIL if p["mil"] else TEXT)
             cy = r.centery
-            self.text(label_of(p), "mb", name_col, (cols[0][1], cy), "midleft", maxw=160)
+            self.text((STAR + " " if self.followed(p) else "") + label_of(p), "mb",
+                      GOLD if self.followed(p) and not p["emerg"] else name_col, (cols[0][1], cy), "midleft", maxw=160)
             self.text(p["type"] or "?", "m", TEXT, (cols[1][1], cy), "midleft", maxw=95)
             self.text(self.route_codes(p) or "-", "m", ACCENT, (cols[2][1], cy), "midleft", maxw=200)
             self.text(fmt_alt(p), "m", alt_text_color(p), (cols[3][1], cy), "midleft")
@@ -1542,6 +1629,238 @@ class App:
         le = pts[-1]
         pygame.draw.aaline(scr, (60, 230, 190), (cx, cy), le)
         pygame.draw.aaline(scr, (30, 150, 120), (cx + 0.7, cy + 0.7), (le[0] + 0.7, le[1] + 0.7))
+
+    # ---------------------------------------------------------- follow / tracking
+    def followed(self, p):
+        return is_followed_raw(p.get("reg"), p.get("hex"))
+
+    def toggle_follow(self, p):
+        reg = (p.get("reg") or (self.lookups.aircraft.get(p["hex"]) or {}).get("reg") or "").upper()
+        if self.followed(p):
+            FOLLOW["list"] = [e for e in FOLLOW["list"]
+                              if not ((reg and (e.get("reg") or "").upper() == reg) or e.get("hex") == p["hex"])]
+            self.show_toast(f"Stopped following {reg or p['hex'].upper()}")
+        else:
+            e = {"reg": reg, "hex": p["hex"]}
+            FOLLOW["list"].append(e)
+            self.follow.check_now(e)
+            self.show_toast(f"Following {reg or p['hex'].upper()}. It'll be tracked whenever it's flying")
+        save_settings()
+
+    def add_follow(self, text):
+        t = text.strip().replace(" ", "")
+        if not t:
+            return
+        if re.fullmatch(r"[0-9A-Fa-f]{6}", t) and not t.upper().startswith("N"):
+            e = {"reg": "", "hex": t.lower()}
+        else:
+            e = {"reg": t.upper(), "hex": ""}
+        if follow_key(e) not in {follow_key(x) for x in FOLLOW["list"]}:
+            FOLLOW["list"].append(e)
+            save_settings()
+            self.follow.check_now(e)
+        self.show_toast(f"Following {follow_key(e)}")
+
+    def remove_follow(self, key):
+        c = self.follow_confirm
+        if not c or c[0] != key or time.time() - c[1] > 4:
+            self.follow_confirm = (key, time.time())
+            return
+        self.follow_confirm = None
+        FOLLOW["list"] = [e for e in FOLLOW["list"] if follow_key(e) != key]
+        if self.track and self.track["key"] == key:
+            self.stop_track(manual=True)
+        save_settings()
+
+    def show_toast(self, text, secs=5):
+        self.toast = (text, time.time() + secs)
+
+    def start_track(self, key, ac):
+        if not self.track:
+            TRACK_SAVED.clear()
+            TRACK_SAVED.update(CENTER)
+        hx = (ac.get("hex") or "").lower()
+        label = key
+        self.track = {"key": key, "hex": hx, "label": label, "started": time.time(), "last": time.time()}
+        CENTER.update(lat=ac["lat"], lon=ac["lon"], name=f"{STAR} {label}")
+        FEED_WAKE.set()
+        self.view = "radar"
+        self.selected = hx
+        self.move_mode = False
+        self.show_toast(f"{label} is flying - tracking it")
+
+    def stop_track(self, manual=False, reason="", quiet=False):
+        t = self.track
+        if not t:
+            return
+        if manual:      # don't yank the view to another plane that's already up; re-arm after they land
+            now = time.time()
+            self.track_dismissed[t["key"]] = now
+            for k, st in self.follow.status.items():
+                if st.get("airborne"):
+                    self.track_dismissed[k] = now
+        self.track = None
+        if TRACK_SAVED:
+            CENTER.update(TRACK_SAVED)
+            TRACK_SAVED.clear()
+        FEED_WAKE.set()
+        self.selected = None
+        if not quiet:
+            self.show_toast(f"Stopped tracking {t['label']}" + (f" - {reason}" if reason else ""))
+
+    def update_tracking(self, planes):
+        now = time.time()
+        st = self.follow.status
+        for k in list(self.track_dismissed):      # re-arm once the plane has landed (or after 6 h)
+            s = st.get(k)
+            if (s and s["checked"] > self.track_dismissed[k] + 5 and not s["airborne"]) \
+                    or now - self.track_dismissed[k] > 6 * 3600:
+                del self.track_dismissed[k]
+        if not self.track:
+            if FOLLOW["auto"] and not self.move_mode:
+                for e in FOLLOW["list"]:
+                    k = follow_key(e)
+                    s = st.get(k)
+                    if s and s["airborne"] and s["ac"] and k not in self.track_dismissed:
+                        self.start_track(k, s["ac"])
+                        break
+            return
+        t = self.track
+        p = next((q for q in planes if q["hex"] == t["hex"]), None)
+        if p:
+            t["last"] = now
+            if p["dist"] > RANGE_MI * 0.35:                 # step the map along with the plane
+                CENTER.update(lat=p["lat"], lon=p["lon"])
+                FEED_WAKE.set()
+        else:
+            s = st.get(t["key"])
+            if s and s["checked"] > t["started"] + 20 and not s["airborne"]:
+                self.stop_track(reason="landed")
+                return
+            if s and s["airborne"] and s["ac"] and s["checked"] > t.get("moved", 0):
+                CENTER.update(lat=s["ac"]["lat"], lon=s["ac"]["lon"])
+                t["moved"] = s["checked"]
+                t["last"] = max(t["last"], s["checked"])
+                FEED_WAKE.set()
+            if now - t["last"] > TRACK_LOST_MINUTES * 60:
+                self.stop_track(reason="signal lost")
+                return
+        self.selected = t["hex"]
+
+    def draw_track_banner(self, planes, width):
+        t = self.track
+        r = pygame.Rect(0, self.TOP_H, width, self.BANNER_H)
+        pygame.draw.rect(self.screen, GOLD, r)
+        p = next((q for q in planes if q["hex"] == t["hex"]), None)
+        bits = [f"{STAR} {t['label']}"]
+        if p:
+            bits += [p["callsign"] if p["callsign"] != t["label"] else "", p["type"] or "", fmt_alt(p)]
+            d = haversine_mi(HOME_LAT, HOME_LON, p["lat"], p["lon"])
+            bits.append(f"{d:,.0f} mi away")
+        else:
+            bits.append("waiting for position" + ELL)
+        stop = pygame.Rect(r.right - 120, r.y + 5, 110, r.h - 10)
+        self.text("   ".join(b for b in bits if b), "mb", (30, 20, 0), (r.x + 14, r.centery), "midleft",
+                  maxw=stop.x - r.x - 24)
+        pygame.draw.rect(self.screen, (60, 40, 0), stop, border_radius=8)
+        self.text("STOP", "mb", (255, 230, 160), stop.center, "center")
+        self.hit(stop.inflate(10, 6), lambda: self.stop_track(manual=True))
+
+    def draw_toast(self):
+        if not self.toast or time.time() > self.toast[1]:
+            self.toast = None
+            return
+        surf = self.f["sb"].render(self.toast[0], True, (255, 255, 255))
+        r = surf.get_rect(midbottom=(SCREEN_W // 2, SCREEN_H - self.TAB_H - 14)).inflate(30, 16)
+        pygame.draw.rect(self.screen, (20, 30, 45), r, border_radius=10)
+        pygame.draw.rect(self.screen, GOLD, r, 2, border_radius=10)
+        self.screen.blit(surf, surf.get_rect(center=r.center))
+
+    def draw_follow(self, area):
+        scr = self.screen
+        st = self.follow.status
+        self.text("FOLLOWING", "sb", DIM, (24, area.y + 14))
+        self.text(f"{len(FOLLOW['list'])} aircraft, checked worldwide every {FOLLOW_POLL_SECONDS}s", "s", DIM,
+                  (150, area.y + 15))
+        cb = pygame.Rect(SCREEN_W - 360, area.y + 10, 24, 24)
+        on = FOLLOW["auto"]
+        pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, cb, border_radius=5)
+        pygame.draw.rect(scr, ACCENT if on else GRID, cb, 2, border_radius=5)
+        if on:
+            pygame.draw.lines(scr, (255, 255, 255), False,
+                              [(cb.x + 5, cb.y + 12), (cb.x + 10, cb.y + 17), (cb.x + 19, cb.y + 6)], 3)
+        lr = self.text("Auto-track when airborne", "sb", TEXT if on else DIM, (cb.right + 8, cb.centery), "midleft")
+        self.hit(pygame.Rect(cb.x - 6, cb.y - 8, lr.right - cb.x + 12, 40),
+                 lambda: (FOLLOW.update(auto=not FOLLOW["auto"]), save_settings()))
+
+        entries = FOLLOW["list"]
+        row_h, y0 = 64, area.y + 46
+        per = (area.h - 46 - 70) // row_h
+        pages = max(1, (len(entries) + per - 1) // per)
+        self.follow_page = min(self.follow_page, pages - 1)
+        if not entries:
+            self.text(f"Nothing followed yet. Tap {STAR_OPEN} FOLLOW on any plane's detail card,", "m", DIM,
+                      (SCREEN_W // 2, area.y + 160), "center")
+            self.text("or add a tail number below.", "m", DIM, (SCREEN_W // 2, area.y + 192), "center")
+        y = y0
+        for e in entries[self.follow_page * per:(self.follow_page + 1) * per]:
+            k = follow_key(e)
+            s = st.get(k)
+            r = pygame.Rect(16, y, SCREEN_W - 32, row_h - 8)
+            tracking = self.track and self.track["key"] == k
+            pygame.draw.rect(scr, (60, 48, 10) if tracking else PANEL2, r, border_radius=10)
+            self.text(STAR, "lb", GOLD, (r.x + 14, r.centery), "midleft")
+            self.text(k, "mb", TEXT, (r.x + 50, r.y + 6))
+            if s is None:
+                info, col = "Checking" + ELL, DIM
+            elif s["airborne"] and s["ac"]:
+                a = s["ac"]
+                d = haversine_mi(HOME_LAT, HOME_LON, a["lat"], a["lon"])
+                b = cardinal(bearing_deg(HOME_LAT, HOME_LON, a["lat"], a["lon"]))
+                alt = a.get("alt_baro")
+                alt = f"{alt:,} ft" if isinstance(alt, (int, float)) else ""
+                fl = (a.get("flight") or "").strip()
+                info = "  ".join(x for x in ["In the air", fl if fl != k else "", a.get("t") or "", alt,
+                                              f"{d:,.0f} mi {b} of home"] if x)
+                col = GOOD
+            else:
+                la = s.get("last_air")
+                info = "Not flying" + (f"   last seen airborne {fmt_age(time.time() - la)}" if la else "")
+                col = DIM
+            self.text(info, "s", col, (r.x + 50, r.y + 33), maxw=r.w - 330)
+            bx = r.right - 10
+            rm = pygame.Rect(bx - 120, r.y + 8, 120, r.h - 16)
+            armed = self.follow_confirm and self.follow_confirm[0] == k and time.time() - self.follow_confirm[1] < 4
+            pygame.draw.rect(scr, EMERG if armed else (70, 25, 25), rm, border_radius=8)
+            self.text("CONFIRM" if armed else "REMOVE", "sb", (255, 220, 220), rm.center, "center")
+            self.hit(rm, lambda k=k: self.remove_follow(k))
+            if tracking:
+                tb = pygame.Rect(rm.x - 130, rm.y, 120, rm.h)
+                pygame.draw.rect(scr, (90, 70, 10), tb, border_radius=8)
+                self.text("STOP", "sb", GOLD, tb.center, "center")
+                self.hit(tb, lambda: self.stop_track(manual=True))
+            elif s and s["airborne"] and s["ac"]:
+                tb = pygame.Rect(rm.x - 130, rm.y, 120, rm.h)
+                pygame.draw.rect(scr, (0, 90, 120), tb, border_radius=8)
+                self.text("TRACK", "sb", TEXT, tb.center, "center")
+                self.hit(tb, lambda k=k, a=s["ac"]: (self.stop_track(quiet=True), self.start_track(k, a)))
+            y += row_h
+        by = area.bottom - 60
+        add = pygame.Rect(16, by, 380, 52)
+        pygame.draw.rect(scr, (0, 90, 120), add, border_radius=10)
+        pygame.draw.rect(scr, ACCENT, add, 2, border_radius=10)
+        self.text("+ ADD TAIL NUMBER", "mb", TEXT, add.center, "center")
+        self.hit(add, lambda: self.open_keyboard("Tail number (e.g. N942DZ) or 6-character ICAO hex",
+                                                 self.add_follow, back="follow", shift=True))
+        if pages > 1:
+            for d, bx2, lbl in ((-1, 420, "PREV"), (1, 640, "NEXT")):
+                b = pygame.Rect(bx2, by, 110, 52)
+                ok = 0 <= self.follow_page + d < pages
+                pygame.draw.rect(scr, PANEL2, b, border_radius=10)
+                self.text(lbl, "sb", ACCENT if ok else (60, 70, 85), b.center, "center")
+                if ok:
+                    self.hit(b, lambda d=d: setattr(self, "follow_page", self.follow_page + d))
+            self.text(f"{self.follow_page + 1} / {pages}", "s", DIM, (585, by + 26), "center")
 
     # ---------------------------------------------------------- ships view
     def draw_ships(self):
@@ -1877,8 +2196,9 @@ class App:
     KB_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
     KB_SYM = ["1234567890", "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?"]
 
-    def open_keyboard(self, prompt, on_done):
-        self.kb = {"prompt": prompt, "text": "", "shift": False, "sym": False, "show": True, "done": on_done}
+    def open_keyboard(self, prompt, on_done, back="system", shift=False):
+        self.kb = {"prompt": prompt, "text": "", "shift": shift, "sym": False, "show": True, "done": on_done,
+                   "back": back}
         self.view = "keyboard"
 
     def draw_keyboard(self, area):
@@ -1932,7 +2252,7 @@ class App:
             bottom += [(70, "`", lambda: add("`"), PANEL2, TEXT), (70, "~", lambda: add("~"), PANEL2, TEXT)]
         rest = W - sum(b[0] for b in bottom) - 2 * 150 - (len(bottom) + 2) * gap
         bottom += [(rest, "space", lambda: add(" "), PANEL2, DIM),
-                   (150, "CANCEL", lambda: (setattr(self, "kb", None), setattr(self, "view", "system")),
+                   (150, "CANCEL", lambda: (setattr(self, "view", kb["back"]), setattr(self, "kb", None)),
                     PANEL2, DIM),
                    (150, "DONE", lambda: self._kb_done(), (0, 90, 120), TEXT)]
         for w_, label, fn, bg, fg in bottom:
@@ -1942,7 +2262,7 @@ class App:
     def _kb_done(self):
         kb = self.kb
         self.kb = None
-        self.view = "system"
+        self.view = kb["back"]
         kb["done"](kb["text"])
 
     def start_move(self):
@@ -1986,7 +2306,15 @@ class App:
             self.text("  MILITARY", "sb", MIL, (tx, y))
         name_col = EMERG if p["emerg"] else (MIL if p["mil"] else TEXT)
         big = "xxl" if area.h > 420 else "xl"
+        if self.track and self.track["hex"] == p["hex"]:
+            self.text(f"  {STAR} TRACKING", "sb", GOLD, (tx + (90 if (p['emerg'] or p['mil']) else 0), y))
         r = self.text(label_of(p), big, name_col, (x - 3, y + 20))
+        fb = pygame.Rect(440, area.y + 10, 170, 44)
+        fol = self.followed(p)
+        pygame.draw.rect(scr, (70, 55, 10) if fol else PANEL2, fb, border_radius=10)
+        pygame.draw.rect(scr, GOLD if fol else GRID, fb, 2, border_radius=10)
+        self.text(f"{STAR} FOLLOWING" if fol else f"{STAR_OPEN} FOLLOW", "sb", GOLD if fol else TEXT, fb.center, "center")
+        self.hit(fb.inflate(8, 8), lambda: self.toggle_follow(p))
         route = self.route_of(p)
         airline = (route or {}).get("airline") or (self.lookups.aircraft.get(p["hex"]) or {}).get("owner") or p["owner"]
         y = r.bottom + 2
@@ -2094,7 +2422,7 @@ class App:
                 if e.type == pygame.KEYDOWN:
                     if e.key in (pygame.K_ESCAPE, pygame.K_q):
                         return
-                    if e.unicode and e.unicode in "1234":
+                    if e.unicode and e.unicode in "12345":
                         self.view = VIEWS[int(e.unicode) - 1]
                     if e.key in (pygame.K_RIGHT, pygame.K_LEFT):
                         step = 1 if e.key == pygame.K_RIGHT else -1
@@ -2114,6 +2442,7 @@ class App:
                 self.tap((int(tx * SCREEN_W), int(ty * SCREEN_H)))
 
             planes, trails, source, last_ok, error = self.store.snapshot()
+            self.update_tracking(planes)
             sel, _ = self.detail_target(planes)
             for i, p in enumerate(planes[:12]):
                 self.lookups.want(p, 0 if p is sel else 1 + i)

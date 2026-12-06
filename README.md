@@ -15,6 +15,7 @@ A touchscreen aircraft and ship tracker for a Raspberry Pi with a 7" 1024×600 H
 - **LIST**: every plane in range, nearest first, with type, route, altitude, speed, distance and direction.
 - **DETAIL**: callsign, airline, route (e.g. ATL → MOB), altitude, speed, heading, climb rate, squawk, aircraft type, registration, owner and a photo when one exists. Tap the card to step to the next plane.
 - **SHIPS**: AIS ship positions in Mobile Bay, with type, status, inbound or outbound in the ship channel, destination and size. Only ships heard in the last hour appear on the map.
+- **FOLLOW**: tap **☆ FOLLOW** on any plane's detail card, or add a tail number (or ICAO hex) on the FOLLOW tab. Followed aircraft are checked worldwide every 30 seconds and starred in gold everywhere. When one is airborne, SkyWatch **auto-tracks** it: the radar jumps to wherever it is and follows it, stepping the map along as it moves, with a gold banner and a **STOP** button. Tracking ends by itself when the plane lands. STOP pauses auto-tracking for every followed plane currently in the air, until each one lands. You can also TRACK one manually from the list or turn auto-track off.
 - **Range** − / + in the top bar: 10 to 100 mi for aircraft, 3 to 35 mi for ships.
 - **Location** button: one-tap presets for home, local airports and bases, 24 major US airports and 18 world hubs, plus "tap the map to move".
 - **Radar / Sat** checkboxes: NOAA NEXRAD precipitation and NASA GOES-East satellite (true color by day, infrared at night), overlaid on the maps.
