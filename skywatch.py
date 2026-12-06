@@ -114,6 +114,7 @@ SHIP_POLL_SECONDS = 60
 SHIP_STALE_MIN = 60                         # older than this = greyed out "ghost"
 SHIP_MAX_AGE_HOURS = 96                     # older than this = not shown at all
 SHIP_MAP_SHOW_STALE = False                 # stale ships stay in the list but are hidden on the map
+SHIPS_ON_RADAR = 8                          # the most recently heard ships (ghosts too) shown on the radar
 # ===============================================================================
 
 # ---- Weather tab: current conditions, from the first source in this list that answers ----
@@ -261,7 +262,7 @@ def alt_text_color(p):
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False}
-UI = {"sweep": True, "rings": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
+UI = {"sweep": True, "rings": True, "radar_ships": True, "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,
         "no_route": False, "min_alt": MIN_ALT_FT, "max_alt": MAX_ALT_FT}   # Settings > FILTERS
@@ -2517,6 +2518,7 @@ class App:
             self.text("N", "sb", GRID, (cx, cy - self.radius - 2), "midbottom")
         if UI["sweep"]:
             self.draw_sweep(cx, cy)
+        self.draw_radar_ships(self.map, rr)
 
         sel = self.selected
         for p in reversed(planes):            # closest drawn last = on top
@@ -3497,20 +3499,7 @@ class App:
             x, y = m.project(q["lat"], q["lon"])
             if not rr.inflate(40, 40).collidepoint(x, y):
                 continue
-            col = q["color"] if not q["stale"] else (85, 92, 104)
-            hdg = q.get("heading")
-            hdg = q.get("cog") if hdg is None or hdg >= 360 else hdg
-            if hdg is None or (not q["moving"] and q.get("heading") in (None, 511)):
-                pygame.draw.circle(scr, col, (int(x), int(y)), 5)
-                pygame.draw.circle(scr, (0, 0, 0), (int(x), int(y)), 5, 1)
-            else:
-                th = math.radians(hdg)
-                c, s_ = math.cos(th), math.sin(th)
-                k = 1.4 if (q.get("length") or 0) > 120 else 1.0
-                hull = [(0, -11), (5, -3), (5, 9), (-5, 9), (-5, -3)]
-                poly = [(x + (px * c - py * s_) * k, y + (px * s_ + py * c) * k) for px, py in hull]
-                pygame.draw.polygon(scr, col, poly)
-                pygame.draw.polygon(scr, (0, 0, 0), poly, 1)
+            self.draw_ship_marker(x, y, q)
             if q["mmsi"] == sel:
                 pygame.draw.circle(scr, (255, 255, 255), (int(x), int(y)), 18, 2)
             if q["moving"] or q["mmsi"] == sel:
@@ -3534,6 +3523,50 @@ class App:
             self.draw_ship_detail(chosen, sr)
         else:
             self.draw_ship_list(ships, sr)
+
+    def draw_ship_marker(self, x, y, q, scale=1.0):
+        scr = self.screen
+        col = q["color"] if not q["stale"] else (85, 92, 104)
+        hdg = q.get("heading")
+        hdg = q.get("cog") if hdg is None or hdg >= 360 else hdg
+        if hdg is None or (not q["moving"] and q.get("heading") in (None, 511)):
+            r = max(3, int(5 * scale))
+            pygame.draw.circle(scr, col, (int(x), int(y)), r)
+            pygame.draw.circle(scr, (0, 0, 0), (int(x), int(y)), r, 1)
+        else:
+            th = math.radians(hdg)
+            c, s_ = math.cos(th), math.sin(th)
+            k = (1.4 if (q.get("length") or 0) > 120 else 1.0) * scale
+            hull = [(0, -11), (5, -3), (5, 9), (-5, 9), (-5, -3)]
+            poly = [(x + (px * c - py * s_) * k, y + (px * s_ + py * c) * k) for px, py in hull]
+            pygame.draw.polygon(scr, col, poly)
+            pygame.draw.polygon(scr, (0, 0, 0), poly, 1)
+
+    def draw_radar_ships(self, m, rr):
+        """The last few ships heard (live or ghost), under the planes on the radar map."""
+        if not UI["radar_ships"]:
+            return
+        recent = sorted(self.shipfeed.snapshot(), key=lambda q: q["age"])
+        shown, labels = 0, []
+        for q in recent:
+            if shown >= SHIPS_ON_RADAR:
+                break
+            x, y = m.project(q["lat"], q["lon"])
+            if not rr.collidepoint(x, y):
+                continue
+            shown += 1
+            self.draw_ship_marker(x, y, q, scale=0.8)
+            name = str(q["name"] or q["mmsi"])
+            lr = pygame.Rect((x + 10, y - 7), self.f["xs"].size(name)).inflate(4, 2)
+            if lr.collidelist(labels) < 0:          # crowded docks: marker only, no overlapping names
+                labels.append(lr)
+                self.text(name, "xs", (150, 160, 175) if not q["stale"] else (95, 102, 114), (x + 10, y - 7))
+            if not self.move_mode:
+                self.hit((x - 16, y - 16, 32, 32), lambda q=q: self._open_ship(q))
+
+    def _open_ship(self, q):
+        self.ship_sel = q["mmsi"]
+        self.view = "ships"
 
     def _pick_ship(self, q):
         self.ship_sel = None if self.ship_sel == q["mmsi"] else q["mmsi"]
@@ -3768,10 +3801,11 @@ class App:
         y += 34
         for key, label in (("sweep", "Radar sweep"),
                            ("rings", "Range rings & mile labels"),
+                           ("radar_ships", "Show the last few ships on the radar"),
                            ("quiet_auto", "Switch the radar to the clock & forecast when the sky is empty"),
                            ("iss", "ISS pass countdown banner"),
                            ("wx_wake", "Severe weather warnings wake it from sleep"),
-                           ("ghost_ships", "Show ghost ships (not heard in the last hour)")):
+                           ("ghost_ships", "Ghost ships on the Ships map (silent 1 hr+)")):
             self.checkbox(x, y, label, UI[key], lambda k=key: self.toggle(UI, k), font="m", maxw=560)
             y += 46
         rx, rw = 650, SCREEN_W - 650 - 24
