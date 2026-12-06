@@ -170,8 +170,8 @@ REPLAY_STEP_S, REPLAY_KEEP_MIN = 20, 50    # aircraft position history for the l
 REPLAY_KEYS = ("hex", "lat", "lon", "track", "alt", "rate", "ground", "emerg", "mil", "callsign", "reg")
 WXMAP_RANGE_STEPS = [25, 50, 100, 150, 200, 300, 500]   # the WX MAP tab (no aircraft, so no feed limit)
 WXMAP_RANGE_MI = 150
-WIND_GRID = (9, 7)            # wind / temperature sample points across the WX MAP (columns, rows)
-WIND_REFRESH_S = 900
+WIND_GRID = (10, 6)           # wind / temperature sample points across the WX MAP (columns, rows)
+WIND_REFRESH_S = 1800         # Open-Meteo's free tier counts every point: 60 points / 30 min stays well under it
 WARN_REFRESH_S = 300
 WARN_WMS = ("https://mesonet.agron.iastate.edu/cgi-bin/wms/us/wwa.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap"
             "&LAYERS=warnings_p&STYLES=&SRS=EPSG:3857&BBOX={bbox}&WIDTH={w}&HEIGHT={h}&FORMAT=image/png&TRANSPARENT=true")
@@ -1678,13 +1678,14 @@ class WxMapData:
         self.grid = {}          # key -> (time, [points])
         self.pending = set()
         self.error = None
+        self.retry_at = {}      # "warn"/"grid" -> don't try again before this (backoff after a failure)
 
     @staticmethod
     def _key(layer):
         return (round(layer.lat, 3), round(layer.lon, 3), round(layer.mpp, 1))
 
     def _spawn(self, key, fn, *args):
-        if key in self.pending:
+        if key in self.pending or time.time() < self.retry_at.get(key[0], 0):
             return
         self.pending.add(key)
 
@@ -1695,7 +1696,9 @@ class WxMapData:
                 self.error = None
             except Exception as e:  # noqa: BLE001
                 self.error = type(e).__name__
-                print("wx map data failed:", e)
+                wait = 900 if "429" in str(e) else 120      # rate-limited: back way off
+                self.retry_at[key[0]] = time.time() + wait
+                print(f"wx map {key[0]} failed ({type(e).__name__}); retrying in {wait // 60} min")
             finally:
                 self.pending.discard(key)
         threading.Thread(target=run, daemon=True).start()
@@ -2194,6 +2197,8 @@ class App:
 
         content_h = SCREEN_H - self.TOP_H - self.TAB_H
         self.radar_rect = pygame.Rect(0, self.TOP_H, 660, content_h)
+        self.wxm_rect = pygame.Rect(0, self.TOP_H, SCREEN_W, content_h)     # WX MAP: full width
+        self.wxm_ctr = self.wxm_rect.center
         self.side_rect = pygame.Rect(660, self.TOP_H, SCREEN_W - 660, content_h)
         self.center = (self.radar_rect.centerx, self.radar_rect.centery)
         self.radius = content_h // 2 - 16
@@ -2246,7 +2251,7 @@ class App:
         if m is None:
             if len(self.maps) >= 6:
                 self.maps.pop(next(iter(self.maps)))
-            m = self.maps[key] = MapLayer(self.session, self.radar_rect, self.center, self.radius, MAP_TILES,
+            m = self.maps[key] = MapLayer(self.session, self.wxm_rect, self.wxm_ctr, self.radius, MAP_TILES,
                                           lat=lat, lon=lon, range_mi=self.wxm_range, style=UI["basemap"])
         return m
 
@@ -2559,8 +2564,8 @@ class App:
         self.screen.blit(snap, (rr.x + dx, rr.y + dy))
 
     def finish_drag(self, dx, dy):
-        cx, cy = self.center
         which = self.view if self.view in ("ships", "wxmap") else "radar"
+        cx, cy = self.wxm_ctr if which == "wxmap" else self.center
         m = {"ships": self.ship_map, "wxmap": self.wxm_map}.get(which) or self.map
         if m.surface:
             self.map_fallback[which] = (m.surface, (dx, dy))
@@ -2595,7 +2600,8 @@ class App:
         self.last_touch = time.time()
         dx, dy = pos[0] - g["start"][0], pos[1] - g["start"][1]
         if not g["drag"]:
-            if (self.view in ("radar", "ships", "wxmap") and self.radar_rect.collidepoint(g["start"])
+            if (self.view in ("radar", "ships", "wxmap")
+                    and (self.wxm_rect if self.view == "wxmap" else self.radar_rect).collidepoint(g["start"])
                     and math.hypot(dx, dy) > self.DRAG_PX):
                 g["drag"] = True
             else:
@@ -2777,7 +2783,8 @@ class App:
 
         # weather checkboxes
         bx = chip.right + 16
-        for key, label in (("radar", "Radar"), ("loop", "Loop"), ("sat", "Sat")):
+        top_boxes = () if self.view == "wxmap" else (("radar", "Radar"), ("loop", "Loop"), ("sat", "Sat"))
+        for key, label in top_boxes:      # WX MAP has its own buttons on the map
             box = pygame.Rect(bx, 12, 20, 20)
             on = self.wx_layers()[key]
             pygame.draw.rect(scr, (0, 90, 120) if on else PANEL2, box, border_radius=4)
@@ -3918,7 +3925,7 @@ class App:
 
     def draw_wxmap(self):
         scr = self.screen
-        rr = self.radar_rect
+        rr = self.wxm_rect
         m = self.wxm_map
         L = WXMAP
         scr.set_clip(rr)
@@ -3946,95 +3953,30 @@ class App:
             parts.append("NWS")
         if L["wind"] or L["temps"]:
             parts.append("Open-Meteo")
-        self.text("   ".join(parts), "xs", (130, 140, 155), (rr.right - 6, rr.bottom - 4), "bottomright")
+        self.text_sh("   ".join(parts), "xs", (150, 160, 175), (rr.x + 8, rr.y + 6))
         self.apply_drag(rr)
         self.draw_basemap_button(rr)
+        self.draw_wxmap_buttons(rr, L)
         scr.set_clip(None)
-        self.draw_wxmap_side(L)
 
-    def draw_wxmap_side(self, L):
-        scr, wx, now = self.screen, self.wx, time.time()
-        sr = self.side_rect
-        pygame.draw.rect(scr, PANEL, sr)
-        x, y = sr.x + 16, sr.y + 10
-        self.text("LAYERS", "sb", DIM, (x, y))
-        y += 30
-        opts = [("radar", "Radar"), ("loop", "Loop"), ("sat", "Satellite"), ("wind", "Wind"),
-                ("temps", "Temps"), ("warn", "Warnings")]
-        for k, (key, label) in enumerate(opts):
-            cx = x + (k % 2) * 170
-            cy = y + (k // 2) * 38
-            self.checkbox(cx, cy, label, L[key], lambda key=key: self.toggle_wx(key), font="s")
-        y += 3 * 38 + 6
-        pygame.draw.line(scr, PANEL2, (sr.x + 10, y), (sr.right - 10, y))
-        y += 10
-        # conditions at home
-        c = wx.cond
-        if c and c.get("temp") is not None:
-            r = self.text(f"{c['temp']:.0f}{DEG}", "lb", TEXT, (x, y))
-            text = (wx.now or {}).get("short") or c.get("text") or ""
-            self.text(text, "s", TEXT, (r.right + 12, y + 2), maxw=sr.right - r.right - 28)
-            bits = []
-            if c.get("wind") is not None:
-                bits.append("Calm" if c["wind"] < 1 else
-                            f"{cardinal(c['wind_dir']) if c.get('wind_dir') is not None else ''} {c['wind']:.0f} mph".strip())
-            if c.get("gust") and c.get("wind") is not None and c["gust"] > c["wind"] + 3:
-                bits[-1] += f" G{c['gust']:.0f}"
-            if c.get("pressure") is not None:
-                arrow = {1: f" {UP}", -1: f" {DN}"}.get(wx.pressure_trend(), "")
-                bits.append(f"{c['pressure']:.2f} in{arrow}")
-            if c.get("humidity") is not None:
-                bits.append(f"{c['humidity']:.0f}%")
-            self.text("   ".join(bits), "xs", DIM, (r.right + 12, y + 24), maxw=sr.right - r.right - 28)
-        elif wx.now:
-            self.text(f"{wx.now['temp']}{DEG}  {wx.now['short']}", "m", TEXT, (x, y), maxw=sr.w - 32)
-        else:
-            self.text("Loading conditions" + ELL, "s", DIM, (x, y))
-        y += 50
-        # rain chance, next 8 hours
-        hrs = [h for h in wx.hourly if h["t"] and h["t"] > now - 3600][:8]
-        if hrs:
-            self.text("RAIN CHANCE", "xs", DIM, (x, y))
-            bw = (sr.w - 32) / len(hrs)
-            for i, h in enumerate(hrs):
-                pop = h.get("pop") or 0
-                bx = x + i * bw
-                base = y + 68
-                bh = 34 * pop / 100
-                pygame.draw.rect(scr, PANEL2, (bx + 4, base - 34, bw - 8, 34), border_radius=3)
-                if bh:
-                    pygame.draw.rect(scr, (60, 140, 230), (bx + 4, base - bh, bw - 8, bh), border_radius=3)
-                self.text(f"{pop:.0f}", "xs", TEXT if pop >= 30 else DIM, (bx + bw / 2, base - 36), "midbottom")
-                self.text(time.strftime("%I%p", time.localtime(h["t"])).lstrip("0").lower()[:-1], "xs", DIM,
-                          (bx + bw / 2, base + 2), "midtop")
-            y += 92
-        # alerts for home
-        pygame.draw.line(scr, PANEL2, (sr.x + 10, y), (sr.right - 10, y))
-        y += 8
-        alerts = wx.alerts
-        self.text("ALERTS HERE" if alerts else "NO ALERTS FOR HOME", "xs", DIM, (x, y))
-        y += 20
-        for a in alerts[:3]:
-            warn = "Warning" in a["event"]
-            r = pygame.Rect(sr.x + 10, y, sr.w - 20, 34)
-            pygame.draw.rect(scr, (90, 20, 20) if warn else (80, 60, 10), r, border_radius=6)
-            until = f"  until {time.strftime('%I:%M %p', time.localtime(a['expires'])).lstrip('0')}" if a.get("expires") else ""
-            self.text(a["event"] + until, "s", (255, 255, 255), (r.x + 8, r.centery + 1), "midleft", maxw=r.w - 16)
-            self.hit(r, lambda i=a["id"]: setattr(self, "wx_open", i))
-            y += 40
-        # radar color key
-        if L["radar"]:
-            ky = sr.bottom - 40
-            stops = [((4, 233, 231), ""), ((1, 159, 244), ""), ((2, 253, 2), "Light"), ((1, 197, 1), ""),
-                     ((0, 142, 0), ""), ((253, 248, 2), "Mod"), ((229, 188, 0), ""), ((253, 149, 0), ""),
-                     ((253, 0, 0), "Heavy"), ((212, 0, 0), ""), ((188, 0, 0), ""), ((248, 0, 253), "Hail"),
-                     ((152, 84, 198), "")]
-            kw = (sr.w - 32) / len(stops)
-            self.text("RADAR", "xs", DIM, (x, ky - 18))
-            for i, (col, lab) in enumerate(stops):
-                pygame.draw.rect(scr, col, (x + i * kw, ky, kw + 1, 10))
-                if lab:
-                    self.text(lab, "xs", DIM, (x + i * kw, ky + 13))
+    def draw_wxmap_buttons(self, rr, L):
+        """Layer toggles floating over the bottom-right of the WX MAP."""
+        scr = self.screen
+        opts = [("radar", "Radar"), ("loop", "Loop"), ("sat", "Sat"), ("wind", "Wind"), ("temps", "Temps"),
+                ("warn", "Warnings")]
+        x = rr.right - 10
+        y = rr.bottom - 52
+        for key, label in reversed(opts):
+            w = self.f["sb"].size(label)[0] + 26
+            b = pygame.Rect(x - w, y, w, 42)
+            on = L[key]
+            sh = pygame.Surface(b.size, pygame.SRCALPHA)
+            sh.fill((0, 90, 120, 225) if on else (15, 22, 32, 200))
+            scr.blit(sh, b.topleft)
+            pygame.draw.rect(scr, ACCENT if on else (90, 100, 115), b, 2, border_radius=8)
+            self.text(label, "sb", (255, 255, 255) if on else DIM, b.center, "center")
+            self.hit(b.inflate(4, 8), lambda key=key: self.toggle_wx(key))
+            x = b.x - 8
 
     # ---------------------------------------------------------- ships view
     def draw_ships(self):
