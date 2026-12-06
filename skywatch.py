@@ -47,7 +47,8 @@ HOME_LON = -88.0431           # (defaults to downtown Mobile, AL)
 HOME_NAME = "Home"
 
 RANGE_MI = 25                 # starting range; change it on screen with the - / + buttons
-RANGE_STEPS = [10, 15, 25, 30, 40, 50, 75, 100, 150, 200, 285]   # 285 mi = the feeds' 250 nm limit
+RANGE_STEPS = [10, 15, 25, 30, 40, 50, 58, 75, 100, 150, 200, 285]   # 58 mi = 50 nm; 285 mi = the feeds' 250 nm limit
+LOCAL_RANGE_MI = 58           # tapping the RADAR or LIST tab snaps back to home at this range (58 mi = 50 nm)
 WIDE_MI = 100                 # past this range: airliners and important planes only, drawn small, no labels
 WIDE_FPS = 8                  # frame-rate cap at wide range (keeps a Pi 3 responsive with hundreds of planes)
 LOG_MAX_MI = 100              # the logbook only records planes within this distance of home
@@ -2848,7 +2849,19 @@ class App:
                 pygame.draw.rect(self.screen, ACCENT, r, 2, border_radius=10)
             self.text(TAB_LABELS.get(v, v.upper()), "mb" if len(TABS) <= 7 else "sb", TEXT if active else DIM,
                       r.center, "center")
-            self.hit(r, lambda v=v: setattr(self, "view", v))
+            self.hit(r, lambda v=v: self.open_tab(v))
+
+    def open_tab(self, v):
+        """RADAR and LIST are for local planes: tapping either one snaps back to home at LOCAL_RANGE_MI.
+        (Not while auto-tracking a followed plane; the map belongs to that plane until it lands or you STOP.)"""
+        self.view = v
+        if v in ("radar", "list") and not self.track:
+            if (CENTER["lat"], CENTER["lon"]) != (HOME_LAT, HOME_LON):
+                set_center(HOME_LAT, HOME_LON, HOME_NAME)
+                self.selected = None
+            if RANGE_MI != LOCAL_RANGE_MI:
+                set_range(LOCAL_RANGE_MI)
+            self.move_mode = False
 
     def draw_banner(self, alerts, now):
         a = alerts[int(now / 3) % len(alerts)]
