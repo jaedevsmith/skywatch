@@ -30,6 +30,7 @@ from .logbook import Logbook
 from .overlays import Weather, WxMapData
 from .ships import ShipFeed
 from .display import FB_PATH, FrameBuffer, TouchReader
+from .web import WebDisplay
 from .ui.common import Common, PLANE_VIEWS, TABS
 from .ui.frame import Frame
 from .ui.maps import MapControls
@@ -55,14 +56,18 @@ class App(Common, Frame, MapControls, RadarTab, ListTab, DetailTab, FollowTab, L
         # shows a black screen on some Pi/OS combos.
         self.fb = None
         self.taps = queue.Queue()
-        use_fb = (not args.windowed and not args.kms and not args.screenshot
+        web = args.web and not args.screenshot
+        use_fb = (not web and not args.windowed and not args.kms and not args.screenshot
                   and os.path.exists(FB_PATH)
                   and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
-        if use_fb:
+        if use_fb or web:
             os.environ["SDL_VIDEODRIVER"] = "dummy"
         pygame.display.init()   # no audio needed
         pygame.font.init()
-        if use_fb:
+        if web:                 # headless server: browsers are the screen (see web.py)
+            self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+            self.fb = WebDisplay(args.web, self.taps)
+        elif use_fb:
             self.display = pygame.display.set_mode((SCREEN_W, SCREEN_H))
             self.fb = FrameBuffer()
             TouchReader(self.taps).start()
@@ -273,6 +278,8 @@ class App(Common, Frame, MapControls, RadarTab, ListTab, DetailTab, FollowTab, L
         clock = pygame.time.Clock()
         start = time.time()
         while True:
+            if isinstance(self.fb, WebDisplay):
+                self.fb.pump_keys()
             for e in pygame.event.get():
                 if e.type == pygame.QUIT:
                     return

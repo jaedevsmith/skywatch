@@ -1,0 +1,56 @@
+# SkyWatch with Docker Compose.
+#
+#   cp .env.example .env        # put your coordinates / weather station in .env (git-ignored)
+#   docker compose up -d --build
+#   open http://<host>:8095/          (set SKYWATCH_PORT in .env to use another port)
+#
+# Settings in skywatch_app/config.py (above the local_config import) can be overridden with
+# SKYWATCH_<NAME>, e.g. SKYWATCH_RANGE_MI=40.
+
+services:
+  skywatch:
+    build: .
+    image: skywatch:latest
+    container_name: skywatch
+    hostname: skywatch
+    restart: unless-stopped
+    ports:
+      - "${SKYWATCH_PORT:-8095}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-America/Chicago}
+    volumes:
+      - skywatch-data:/data            # settings, logbook, map tile cache
+      # Or keep using a local_config.py instead of .env:
+      # - ./local_config.py:/app/local_config.py:ro
+
+  # Optional: drive the Pi's own HDMI screen + touchscreen from a container instead of the
+  # systemd service.  docker compose --profile pi up -d --build   (stop the systemd service first)
+  skywatch-pi:
+    profiles: ["pi"]
+    build: .
+    image: skywatch:latest
+    container_name: skywatch-pi
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: ${TZ:-America/Chicago}
+      SKYWATCH_WEB_PORT: ""            # framebuffer mode, not web mode
+    group_add:                         # host group IDs for video + input (check: getent group video input)
+      - "${VIDEO_GID:-44}"
+      - "${INPUT_GID:-105}"
+    devices:
+      - /dev/fb0:/dev/fb0
+      - /dev/input:/dev/input
+    volumes:
+      - skywatch-data:/data
+      - /run/udev:/run/udev:ro
+    healthcheck:
+      disable: true
+
+volumes:
+  skywatch-data:

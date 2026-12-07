@@ -106,6 +106,25 @@ try:
 except ImportError:
     pass
 
+
+def _env_overrides():
+    """Docker-friendly config: SKYWATCH_<SETTING>=value overrides any setting above, e.g.
+    SKYWATCH_HOME_LAT=30.12  SKYWATCH_WU_STATION=KALMOBIL99  SKYWATCH_RANGE_MI=40.
+    Values are read as Python literals (numbers, lists, True/False); anything else is a plain string."""
+    import ast
+    g = globals()
+    for key, raw in os.environ.items():
+        name = key[len("SKYWATCH_"):] if key.startswith("SKYWATCH_") else None
+        if not name or not name.isupper() or name not in g or callable(g[name]):
+            continue
+        try:
+            g[name] = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            g[name] = raw
+
+
+_env_overrides()
+
 SOURCES = [
     ("adsb.lol", "https://api.adsb.lol/v2/point/{lat:.4f}/{lon:.4f}/{nm}"),
     ("adsb.fi", "https://opendata.adsb.fi/api/v3/lat/{lat:.4f}/lon/{lon:.4f}/dist/{nm}"),

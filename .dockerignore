@@ -1,0 +1,7 @@
+.git
+.env
+local_config.py
+settings.json
+__pycache__
+*.pyc
+docs

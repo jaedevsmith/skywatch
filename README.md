@@ -71,6 +71,28 @@ The tabs, left to right: WX MAP, WEATHER, RADAR, LIST, SHIPS, FOLLOW, LOGBOOK, S
 
 To update later: `git pull && sudo systemctl restart skywatch`.
 
+## Docker (any server, view it in a browser)
+
+SkyWatch also runs headless in a container. It draws the same 1024×600 screen and streams it to a web page. Clicks and taps there work like the touchscreen, so you can use it from a phone, tablet, TV browser or desktop.
+
+```
+git clone https://github.com/jaedevsmith/skywatch.git
+cd skywatch
+cp .env.example .env        # set SKYWATCH_HOME_LAT / _LON, weather station, TZ, port
+docker compose up -d --build
+```
+Then open `http://<server>:8095/`. To update: `git pull && docker compose up -d --build`.
+
+- **Settings:** settings in `skywatch_app/config.py` can be set as `SKYWATCH_<NAME>` in `.env`, for example `SKYWATCH_RANGE_MI=40`. You can also mount a `local_config.py` (see the comment in `docker-compose.yml`).
+- **Port:** `SKYWATCH_PORT` in `.env` (default 8095).
+- **Data:** settings, the logbook and the map cache are kept in the `skywatch-data` volume.
+- **One shared screen:** everyone viewing sees and controls the same screen, like a remote desktop. Frames are only encoded while someone is watching, and only when the picture changes.
+- **Not in the container:** the WiFi, reboot and shutdown buttons on the System screen. They manage the Pi, not a container.
+- **Other URLs:** `/snapshot.jpg` returns the current screen, and `/healthz` is the health check.
+- **No Docker?** `python3 skywatch.py --web 8095` does the same thing directly.
+- **On the Pi's own screen:** `docker compose --profile pi up -d --build` runs the framebuffer and touchscreen version in a container. Stop the systemd service first (`sudo systemctl disable --now skywatch`). If your `video`/`input` group IDs aren't 44/105, set `VIDEO_GID` and `INPUT_GID` in `.env` (`getent group video input`).
+- **Remote viewing:** there's no login on the page. Keep the port on your LAN or reach it over Tailscale (`http://<server's tailscale name>:8095/`); don't forward it on the router.
+
 ## Settings
 
 Defaults are at the top of `skywatch_app/config.py`. Put your own values in **`local_config.py`** (same folder, git-ignored). Any setting there overrides the default, and `git pull` won't touch it.

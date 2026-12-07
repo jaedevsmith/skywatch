@@ -3,3 +3,4 @@ __pycache__/
 settings.json
 .DS_Store
 local_config.py
+.env
