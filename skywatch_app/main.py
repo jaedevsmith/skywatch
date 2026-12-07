@@ -25,6 +25,9 @@ def main():
     load_settings()
     try:
         app = App(args)
+        if args.web:            # the mobile web UI's JSON API, next to the classic stream
+            from .api import WebApi
+            app.fb.api = WebApi(app)
         app.move_mode = args.move
         app.run()
     except KeyboardInterrupt:

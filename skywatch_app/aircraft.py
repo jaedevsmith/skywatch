@@ -343,6 +343,7 @@ class Lookups(threading.Thread):
                             "reg": ac.get("registration"),
                         }
                         url = ac.get("url_photo_thumbnail") or ac.get("url_photo")
+                        self.aircraft[key]["photo"] = url      # for the web UI
                         if url:
                             img = self.session.get(url, timeout=10)
                             img.raise_for_status()

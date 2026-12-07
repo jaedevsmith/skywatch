@@ -205,7 +205,7 @@ class App(Common, Frame, MapControls, RadarTab, ListTab, DetailTab, FollowTab, L
         return m
 
     def go_to_sleep(self, scheduled=False):
-        if self.asleep:
+        if self.asleep or getattr(self.args, "web", None):    # web mode: phones still need fresh data
             return
         self.sched_slept = scheduled
         self.asleep = True

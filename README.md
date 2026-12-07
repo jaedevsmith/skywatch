@@ -73,7 +73,10 @@ To update later: `git pull && sudo systemctl restart skywatch`.
 
 ## Docker (any server, view it in a browser)
 
-SkyWatch also runs headless in a container. It draws the same 1024×600 screen and streams it to a web page. Clicks and taps there work like the touchscreen, so you can use it from a phone, tablet, TV browser or desktop.
+SkyWatch also runs headless in a container and serves a web app made for phones, tablets and desktops:
+WX MAP (radar loop, satellite, NWS warnings, wind and temperatures on a pinch-zoom map), WEATHER, RADAR
+(planes with trails; tap one for its route, photo and details), LIST, and under MORE the ships, follow list,
+logbook and sky. Every viewer gets their own map and settings. The Pi's own screen, streamed, is at `/classic`.
 
 ```
 git clone https://github.com/jaedevsmith/skywatch.git
@@ -86,7 +89,9 @@ Then open `http://<server>:8095/`. To update: `git pull && docker compose up -d 
 - **Settings:** settings in `skywatch_app/config.py` can be set as `SKYWATCH_<NAME>` in `.env`, for example `SKYWATCH_RANGE_MI=40`. You can also mount a `local_config.py` (see the comment in `docker-compose.yml`).
 - **Port:** `SKYWATCH_PORT` in `.env` (default 8095).
 - **Data:** settings, the logbook and the map cache are kept in the `skywatch-data` volume.
-- **One shared screen:** everyone viewing sees and controls the same screen, like a remote desktop. Frames are only encoded while someone is watching, and only when the picture changes.
+- **Add to Home Screen** on a phone and it opens full screen like an app.
+- **The classic stream** (`/classic`) is one shared screen: everyone viewing it sees and controls the same screen, like a remote desktop. Frames are only encoded while someone is watching, and only when the picture changes.
+- **Map data** (tiles, radar, satellite, warnings, wind) loads in the browser straight from Esri, Iowa State/NOAA, NASA and Open-Meteo. Planes, routes, weather, ships, the logbook and the sky come from the container (`/api/...`).
 - **Not in the container:** the WiFi, reboot and shutdown buttons on the System screen. They manage the Pi, not a container.
 - **Other URLs:** `/snapshot.jpg` returns the current screen, and `/healthz` is the health check.
 - **No Docker?** `python3 skywatch.py --web 8095` does the same thing directly.

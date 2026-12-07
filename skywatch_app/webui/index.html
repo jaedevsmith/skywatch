@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SkyWatch</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080c14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SkyWatch">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="more.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">SKY<span>WATCH</span></div>
+  <button id="place-btn" class="place" aria-label="Choose location"><span id="place-name">Home</span> <i>▾</i></button>
+  <div class="status"><span id="dot" class="dot"></span><span id="status-text"></span></div>
+  <div id="clock" class="clock"></div>
+  <nav id="tabs-wide" class="tabs-wide" aria-label="Views"></nav>
+</header>
+
+<main id="main">
+  <section id="view-map" class="view map-view">
+    <div id="map"></div>
+    <div id="banner" class="banner" hidden></div>
+    <div id="chips" class="chips" role="toolbar" aria-label="Map layers"></div>
+    <div id="map-btns" class="map-btns">
+      <button id="btn-home" class="round" aria-label="Back to home" title="Back to home">⌂</button>
+      <button id="btn-basemap" class="round basemap" aria-label="Switch map style" title="Map / satellite"></button>
+    </div>
+    <div id="loopbar" class="loopbar" hidden>
+      <button id="loop-play" class="loop-play" aria-label="Pause loop">❚❚</button>
+      <div class="loop-track"><div id="loop-fill" class="loop-fill"></div></div>
+      <span id="loop-label" class="loop-label"></span>
+    </div>
+    <div id="map-msg" class="map-msg" hidden></div>
+  </section>
+
+  <section id="view-weather" class="view scroll" hidden>
+    <div id="wx" class="wx"></div>
+  </section>
+
+  <section id="view-list" class="view scroll" hidden>
+    <div class="list-head"><span id="list-title">Aircraft</span><span id="list-count" class="dim"></span></div>
+    <div id="list" class="plist"></div>
+  </section>
+
+  <section id="view-more" class="view scroll" hidden>
+    <div id="more" class="more"></div>
+  </section>
+</main>
+
+<nav id="tabs" class="tabs" aria-label="Views"></nav>
+
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-grip" id="sheet-grip"></div>
+  <button class="sheet-close" id="sheet-close" aria-label="Close">✕</button>
+  <div id="sheet-body" class="sheet-body"></div>
+</div>
+<div id="scrim" class="scrim" hidden></div>
+
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="app.js"></script>
+<script src="more.js"></script>
+</body>
+</html>

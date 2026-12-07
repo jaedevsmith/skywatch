@@ -73,6 +73,7 @@ class WebDisplay:
         self.clients = 0
         self.last_raw, self.last_sent = None, 0.0
         self.sleeping = False
+        self.api = None               # api.WebApi, set by main() in web mode
         page = WEB_PAGE.replace("__W__", str(SCREEN_W)).replace("__H__", str(SCREEN_H)).encode()
         web = self
 
@@ -91,9 +92,16 @@ class WebDisplay:
                 self.wfile.write(body)
 
             def do_GET(self):
-                path = self.path.split("?")[0]
-                if path in ("/", "/index.html"):
+                path, _, qs = self.path.partition("?")
+                api = web.api
+                if path.startswith("/api/") and api is not None:
+                    return self._api(api, path, qs)
+                if path == "/classic" or (path in ("/", "/index.html") and api is None):
                     self._send(200, page, "text/html; charset=utf-8")
+                elif api is not None and path not in ("/healthz", "/snapshot.jpg", "/stream.mjpg") \
+                        and api.static(path) is not None:
+                    body, ctype = api.static(path)
+                    self._send(200, body, ctype)
                 elif path == "/healthz":
                     self._send(200, b"ok\n", "text/plain")
                 elif path == "/snapshot.jpg":
@@ -108,6 +116,31 @@ class WebDisplay:
                     self.stream()
                 else:
                     self._send(404, b"not found\n", "text/plain")
+
+            def _api(self, api, path, qs, method="GET"):
+                from urllib.parse import parse_qsl
+                q = dict(parse_qsl(qs))
+                try:
+                    if path == "/api/config":
+                        code, body = 200, api.config()
+                    elif path == "/api/planes":
+                        code, body = api.planes(q)
+                    elif path.startswith("/api/plane/"):
+                        code, body = api.plane(path[len("/api/plane/"):])
+                    elif path == "/api/weather":
+                        code, body = api.weather()
+                    elif method == "POST" and path in api.post_routes:
+                        code, body = api.post_routes[path](self._json())
+                    elif method == "GET" and path in api.get_routes:
+                        code, body = api.get_routes[path](q)
+                    else:
+                        code, body = 404, {"error": "not found"}
+                except Exception as e:  # noqa: BLE001 - never take the server down
+                    import traceback
+                    traceback.print_exc()
+                    code, body = 500, {"error": type(e).__name__}
+                self._send(code, json.dumps(body, default=str, separators=(",", ":")).encode(),
+                           "application/json")
 
             def stream(self):
                 self.send_response(200)
@@ -146,6 +179,8 @@ class WebDisplay:
 
             def do_POST(self):
                 path = self.path.split("?")[0]
+                if path.startswith("/api/") and web.api is not None:
+                    return self._api(web.api, path, "", "POST")
                 d = self._json()
                 if path == "/input" and d.get("k") in ("down", "move", "up"):
                     try:
