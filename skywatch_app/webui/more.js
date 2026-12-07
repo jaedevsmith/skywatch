@@ -112,14 +112,14 @@
       const v = (x) => x == null || x === "" ? "—" : x;
       const size = s.length && s.beam ? `${s.length} × ${s.beam} m` : s.length ? `${s.length} m` : "—";
       const cells = [
-        ["STATUS", s.status], ["SPEED", s.sog != null ? s.sog.toFixed(1) + " kn" : "—"],
-        ["COURSE", s.cog != null ? Math.round(s.cog) + "° " + cardinal(s.cog) : "—"],
-        ["DESTINATION", v(s.dest)], ["ETA (SHIP-REPORTED)", v(s.eta)], ["SIZE", size],
-        ["DRAUGHT", s.draught ? s.draught + " m" : "—"], ["FLAG", v(s.flag)], ["MMSI", s.mmsi],
-        ["IMO", v(s.imo)], ["CALLSIGN", v(s.callsign)], ["LAST HEARD", fmtAge(s.age) + (s.source ? " via " + s.source : "")],
+        ["Status", s.status], ["Speed", s.sog != null ? s.sog.toFixed(1) + " kn" : "—"],
+        ["Course", s.cog != null ? Math.round(s.cog) + "° " + cardinal(s.cog) : "—"],
+        ["Destination", v(s.dest)], ["ETA (reported by the ship)", v(s.eta)], ["Size", size],
+        ["Draught", s.draught ? s.draught + " m" : "—"], ["Flag", v(s.flag)], ["MMSI", s.mmsi],
+        ["IMO", v(s.imo)], ["Call sign", v(s.callsign)], ["Last heard", fmtAge(s.age) + (s.source ? " via " + s.source : "")],
       ];
-      return `<div class="sw-sheet" data-ship="${esc(s.mmsi)}"><div class="d-head"><div class="d-cs${s.stale ? " sh-stale" : ""}">${esc(shipName(s))}${s.stale ? ' <span class="tag sh-tag-st">STALE</span>' : ""}</div>
-        <div class="d-air" style="color:${s.stale ? "var(--dim)" : esc(s.color)}">${esc(s.kind)}${s.flag ? " · " + esc(s.flag) : ""}${s.dir ? " · " + esc(s.dir) : ""}</div></div>
+      return `<div class="sw-sheet" data-ship="${esc(s.mmsi)}"><div class="d-head"><div class="d-cs${s.stale ? " sh-stale" : ""}">${esc(shipName(s))}${s.stale ? ' <span class="tag sh-tag-st">Stale</span>' : ""}</div>
+        <div class="d-air" style="color:${s.stale ? "var(--dim)" : esc(s.color)}">${esc(s.kind)}${s.flag ? ", " + esc(s.flag) : ""}${s.dir ? ", " + esc(s.dir.toLowerCase()) : ""}</div></div>
         <div class="d-grid">${cells.map(([k, x]) => `<div class="d-cell"><div class="k">${k}</div><div class="v">${esc(x)}</div></div>`).join("")}</div>
         <div class="d-btns"><button class="btn" data-act="sh-show">Show on map</button></div></div>`;
     }
@@ -148,9 +148,9 @@
       if (!root || !data) return;
       const ships = data.ships;
       const live = ships.filter((s) => !s.stale).length;
-      headEl.innerHTML = ships.length ? `<b>${ships.length} ship${ships.length === 1 ? "" : "s"}</b> <span class="dim">${live} live · ${ships.length - live} stale</span>` : "<b>Ships</b>";
+      headEl.innerHTML = ships.length ? `<b>${ships.length} ship${ships.length === 1 ? "" : "s"}</b> <span class="dim">${live} live, ${ships.length - live} stale</span>` : "<b>Ships</b>";
       const upd = data.last_ok ? "updated " + fmtAge(data.now - data.last_ok) : "";
-      srcEl.textContent = err ? err : [data.source, data.error, upd].filter(Boolean).join(" · ");
+      srcEl.textContent = err ? err : [data.source, data.error, upd].filter(Boolean).join(", ");
       srcEl.classList.toggle("bad", !!(err || data.error));
       // map
       const seen = new Set();
@@ -180,7 +180,7 @@
         return;
       }
       listEl.innerHTML = ships.map((s) => {
-        const sub = [s.kind, s.status, s.dest ? "→ " + s.dest : ""].filter(Boolean).map(esc).join(" · ");
+        const sub = [s.kind, s.status, s.dest ? "to " + s.dest : ""].filter(Boolean).map(esc).join(", ");
         return `<button class="prow sh-row${s.stale ? " stale" : ""}${s.mmsi === sel ? " sel" : ""}" data-mmsi="${esc(s.mmsi)}">
           <span class="bar" style="background:${s.stale ? "#464c58" : esc(s.color)}"></span>
           <span style="min-width:0"><div class="cs">${esc(shipName(s))}</div><div class="sub">${sub}</div></span>
@@ -217,10 +217,10 @@
         attribution: i === 0 ? esc(SW.S.cfg.credits.map) : "" }).addTo(map));
       const h = SW.S.cfg.home;
       L.marker([h.lat, h.lon], { icon: L.divIcon({ className: "", html: '<div class="home-mk"></div>', iconSize: [14, 14], iconAnchor: [7, 7] }), interactive: false, keyboard: false }).addTo(map);
-      const v = SW.store.get("shipsView", null);
+      const v = SW.store.get("shipsView2", null);
       if (v && isFinite(v.lat) && isFinite(v.lon) && isFinite(v.z)) { map.setView([v.lat, v.lon], v.z, { animate: false }); viewSet = true; }
       else homeView();
-      map.on("moveend", () => { if (!map || !viewSet) return; const cc = map.getCenter(); SW.store.set("shipsView", { lat: +cc.lat.toFixed(4), lon: +cc.lng.toFixed(4), z: map.getZoom() }); });
+      map.on("moveend", () => { if (!map || !viewSet) return; const cc = map.getCenter(); SW.store.set("shipsView2", { lat: +cc.lat.toFixed(4), lon: +cc.lng.toFixed(4), z: map.getZoom() }); });
       map.on("zoomend", declutter);
       map.on("click", () => { if (sel != null) { sel = null; render(); } });
       ro = new ResizeObserver(() => { if (map) map.invalidateSize(); });
@@ -228,7 +228,7 @@
       root.addEventListener("click", (e) => {
         const b = e.target.closest("[data-act], .sh-row");
         if (!b) return;
-        if (b.dataset.act === "home") { homeView(); SW.store.set("shipsView", null); }
+        if (b.dataset.act === "home") { homeView(); SW.store.set("shipsView2", null); }
         else if (b.dataset.act === "ghosts") {
           ghosts = !ghosts; SW.store.set("shipGhosts", ghosts);
           b.classList.toggle("on", ghosts); b.setAttribute("aria-pressed", ghosts); render();
@@ -263,9 +263,9 @@
       if (e.state === "airborne" && a) {
         const bits = ["In the air", a.cs && a.cs !== e.key ? a.cs : "", a.type || "", a.alt != null ? fmtInt(a.alt) + " ft" : "",
           a.mph != null ? a.mph + " mph" : "", e.dist != null ? fmtInt(e.dist) + " mi " + e.dir + " of home" : ""];
-        return [bits.filter(Boolean).join(" · "), "fo-air"];
+        return [bits.filter(Boolean).join(", "), "fo-air"];
       }
-      const last = e.last_air ? " · last seen airborne " + fmtAge(data.now - e.last_air) : "";
+      const last = e.last_air ? ", last seen airborne " + fmtAge(data.now - e.last_air) : "";
       if (e.state === "ground" && a) return ["On the ground" + (e.dist != null ? ", " + fmtInt(e.dist) + " mi " + e.dir + " of home" : "") + last, "dim"];
       return ["Not flying" + last, "dim"];
     }
@@ -283,8 +283,8 @@
         const [txt, cls] = info(e);
         const air = e.state === "airborne" && e.ac;
         const isArmed = armed[e.key] && now - armed[e.key] < 4000;
-        const tags = (air && e.near ? '<span class="tag fo-near">NEAR HOME</span>' : "") +
-          (data.tracking === e.key ? '<span class="tag f" title="The SkyWatch screen is tracking it">TRACKING</span>' : "");
+        const tags = (air && e.near ? '<span class="tag fo-near">Near home</span>' : "") +
+          (data.tracking === e.key ? '<span class="tag f" title="The SkyWatch screen is tracking it">Tracking</span>' : "");
         const checked = e.checked ? "checked " + fmtAge(data.now - e.checked).replace("now", "just now") : "";
         return `<div class="card fo-row${air ? " air" : ""}" data-key="${esc(e.key)}">
           <div class="fo-top"><span class="fo-star" aria-hidden="true">★</span><div class="fo-main">
@@ -404,36 +404,36 @@
       const st = data.stats, cards = [];
       const bits = [`${fmtInt(st.today_types)} types`, `${fmtInt(st.today_mil)} military`];
       if (st.busiest_hour != null) bits.push("busiest hour " + fmtHour(st.busiest_hour));
-      cards.push(`<div class="card"><h4>TODAY</h4><div class="lb-today"><span class="big">${fmtInt(st.today_count)}</span><span class="dim">aircraft overhead</span></div>
-        <div class="dim lb-bits">${bits.map(esc).join(" · ")}</div><h4 class="lb-h">LAST 14 DAYS</h4>${bars(st)}</div>`);
+      cards.push(`<div class="card"><h4>Today</h4><div class="lb-today"><span class="big">${fmtInt(st.today_count)}</span><span class="dim">aircraft overhead</span></div>
+        <div class="dim lb-bits">${bits.map(esc).join(", ")}</div><h4 class="lb-h">Last 14 days</h4>${bars(st)}</div>`);
       const recs = [];
       let c = st.closest;
-      if (c) recs.push(["Closest pass", `${c.who || "?"}${c.type ? " " + c.type : ""} · ${c.dist != null ? c.dist.toFixed(1) : "?"} mi out, ${fmtInt(c.alt)} ft`, when(c.t)]);
+      if (c) recs.push(["Closest pass", `${c.who || "?"}${c.type ? " " + c.type : ""}, ${c.dist != null ? c.dist.toFixed(1) : "?"} mi out, ${fmtInt(c.alt)} ft`, when(c.t)]);
       c = st.far_orig;
-      if (c) recs.push(["Farthest origin", `${c.who} from ${c.orig} · ${fmtInt(c.orig_dist)} mi away`, when(c.t)]);
+      if (c) recs.push(["Farthest origin", `${c.who} from ${c.orig}, ${fmtInt(c.orig_dist)} mi away`, when(c.t)]);
       c = st.far_dest;
-      if (c) recs.push(["Farthest destination", `${c.who} to ${c.dest} · ${fmtInt(c.dest_dist)} mi away`, when(c.t)]);
-      cards.push(`<div class="card"><h4>RECORDS</h4>${recs.length ? recs.map(([k, v, w]) =>
+      if (c) recs.push(["Farthest destination", `${c.who} to ${c.dest}, ${fmtInt(c.dest_dist)} mi away`, when(c.t)]);
+      cards.push(`<div class="card"><h4>Records</h4>${recs.length ? recs.map(([k, v, w]) =>
         `<div class="lb-rec"><div class="k">${esc(k)}</div><div class="v">${esc(v)} <span class="dim">(${esc(w)})</span></div></div>`).join("")
         : '<div class="dim">Records appear as planes pass over.</div>'}</div>`);
       const since = st.since ? new Date(st.since * 1000).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }) : "—";
       const typeRows = (rows, right, cls) => rows.map((r) => `<div class="lb-type"><b class="${cls}">${esc(r.type)}</b><span class="desc">${esc(r.desc || "")}</span><span class="r">${esc(right(r))}</span></div>`).join("");
-      cards.push(`<div class="card"><h4>TYPES COLLECTED</h4><div class="lb-today"><span class="big gold">${fmtInt(st.types_total)}</span><span class="dim">${fmtInt(st.total)} passes logged since ${esc(since)}</span></div>
-        ${st.newest.length ? `<h4 class="lb-h">NEWEST</h4>${typeRows(st.newest, (r) => when(r.t), "gold")}` : ""}
-        ${st.top_types.length ? `<h4 class="lb-h">MOST SEEN</h4>${typeRows(st.top_types, (r) => fmtInt(r.n), "")}` : ""}</div>`);
+      cards.push(`<div class="card"><h4>Types collected</h4><div class="lb-today"><span class="big gold">${fmtInt(st.types_total)}</span><span class="dim">${fmtInt(st.total)} passes logged since ${esc(since)}</span></div>
+        ${st.newest.length ? `<h4 class="lb-h">Newest</h4>${typeRows(st.newest, (r) => when(r.t), "gold")}` : ""}
+        ${st.top_types.length ? `<h4 class="lb-h">Most seen</h4>${typeRows(st.top_types, (r) => fmtInt(r.n), "")}` : ""}</div>`);
       if (st.top_airlines.length) {
-        cards.push(`<div class="card"><h4>TOP AIRLINES TODAY</h4>${st.top_airlines.map((a) =>
+        cards.push(`<div class="card"><h4>Top airlines today</h4>${st.top_airlines.map((a) =>
           `<div class="lb-type"><span class="desc lb-al">${esc(a.name)}</span><span class="r">${fmtInt(a.n)}</span></div>`).join("")}</div>`);
       }
       const rec = data.recent || [];
-      cards.push(`<div class="card lb-recent"><h4>RECENT PASSES</h4>${rec.length ? '<div class="lb-list">' + rec.map((p) => {
+      cards.push(`<div class="card lb-recent"><h4>Recent passes</h4>${rec.length ? '<div class="lb-list">' + rec.map((p) => {
         const who = p.cs || p.reg || (p.hex || "").toUpperCase();
         const route = p.orig && p.dest ? `${p.orig} → ${p.dest}` : "";
-        const sub = [p.desc || p.type, p.airline, route].filter(Boolean).join(" · ");
+        const sub = [p.desc || p.type, p.airline, route].filter(Boolean).join(", ");
         return `<div class="lb-pass"><div class="m"><div class="w">${esc(who)}${p.mil ? ' <span class="tag m">MIL</span>' : ""}</div><div class="s dim">${esc(sub || " ")}</div></div>
-          <div class="r"><div>${esc(SW.fmtTime(p.last))}</div><div class="dim">${p.dist != null ? p.dist.toFixed(1) + " mi" : ""}${p.alt ? " · " + fmtInt(p.alt) + " ft" : ""}</div></div></div>`;
+          <div class="r"><div>${esc(SW.fmtTime(p.last))}</div><div class="dim">${p.dist != null ? p.dist.toFixed(1) + " mi" : ""}${p.alt ? ", " + fmtInt(p.alt) + " ft" : ""}</div></div></div>`;
       }).join("") + "</div>" : `<div class="dim">${esc(data.recent_error || "No passes in the last day yet.")}</div>`}
-        <div class="dim lb-note">Planes within ${fmtInt(data.log_max_mi)} mi of home, logged while the SkyWatch screen is centered on home.${err ? " · " + esc(err) : ""}</div></div>`);
+        <div class="dim lb-note">Planes within ${fmtInt(data.log_max_mi)} mi of home, logged while the SkyWatch screen is centered on home.${err ? " " + esc(err) : ""}</div></div>`);
       root.innerHTML = cards.join("");
     }
     async function load() {
@@ -582,7 +582,7 @@
       const bright = starsData && starsData.stars ? starsData.stars.filter((x) => x[4]).sort((a, b) => a[2] - b[2]).slice(0, 5).map((x) => x[4]) : [];
       const passes = (data.passes || []).filter((p) => p.set > now);
       panel.innerHTML = `
-        <div class="card"><h4>NIGHT SKY <span class="sky-sub">looking straight up, north at the top</span></h4>
+        <div class="card"><h4>Night sky <span class="sky-sub">looking straight up, north at the top</span></h4>
           <div class="sky-state">${esc(state)}</div><div class="dim">Sun ${Math.abs(Math.round(s))}° ${s > 0 ? "above" : "below"} the horizon</div>
           <div class="sky-moon"><canvas class="sky-mooncv" width="40" height="40" aria-hidden="true"></canvas><div>
             <div class="b">${esc(m.name)}, ${Math.round(m.illum * 100)}% lit</div>
@@ -591,14 +591,14 @@
           ${passes.length ? `<div class="sky-passes">${passes.map((p) => {
             const dur = Math.max(1, Math.round((p.set - p.rise) / 60));
             return `<div class="sky-pass${p.visible ? " vis" : ""}"><div class="t"><b>${esc(SW.fmtTime(p.rise))}</b><span class="dim">${esc(dayWord(p.rise))}</span></div>
-              <div class="m"><div>max ${Math.round(p.max_el)}° · ${dur} min</div><div class="dim">${esc(cardinal(p.rise_az))} → ${esc(cardinal(p.set_az))}</div></div>
-              <div class="v">${p.visible ? '<span class="tag sky-vis">VISIBLE</span>' : ""}</div></div>`;
+              <div class="m"><div>${Math.round(p.max_el)}° high, ${dur} min</div><div class="dim">${esc(cardinal(p.rise_az))} → ${esc(cardinal(p.set_az))}</div></div>
+              <div class="v">${p.visible ? '<span class="tag sky-vis">Visible</span>' : ""}</div></div>`;
           }).join("")}</div>` : ""}</div>
-        <div class="card sky-lines"><h4>UP RIGHT NOW</h4>
+        <div class="card sky-lines"><h4>Up right now</h4>
           <div>${ns} satellite${ns === 1 ? "" : "s"} above the horizon <span class="dim">(${lit} sunlit, white)</span></div>
           <div>${data.planes.length} aircraft above the horizon <span class="dim">(red)</span></div>
           ${bright.length ? `<div>Bright stars up: ${bright.map(esc).join(", ")}</div>` : ""}
-          <div class="dim sky-credit">Stars: d3-celestial (BSD) · Orbits: CelesTrak / AMSAT${err ? " · " + esc(err) : ""}</div></div>`;
+          <div class="dim sky-credit">Stars from d3-celestial (BSD), orbits from CelesTrak and AMSAT.${err ? " " + esc(err) : ""}</div></div>`;
       moonCv = panel.querySelector(".sky-mooncv");
       if (moonCv) {
         const dpr = Math.min(4, window.devicePixelRatio || 1);
@@ -643,8 +643,8 @@
     return { open, close };
   })();
 
-  SW.registerMore({ id: "ships", label: "SHIPS", desc: "Ship traffic (AIS)", open: Ships.open, close: Ships.close });
-  SW.registerMore({ id: "follow", label: "FOLLOW", desc: "Aircraft you follow", open: Follow.open, close: Follow.close });
-  SW.registerMore({ id: "logbook", label: "LOGBOOK", desc: "Planes over home", open: Logbook.open, close: Logbook.close });
-  SW.registerMore({ id: "sky", label: "SKY", desc: "Stars, moon, ISS & satellites", open: Sky.open, close: Sky.close });
+  SW.registerMore({ id: "ships", label: "Ships", desc: "Ships in and around the port", open: Ships.open, close: Ships.close });
+  SW.registerMore({ id: "follow", label: "Follow list", desc: "Aircraft you keep an eye on", open: Follow.open, close: Follow.close });
+  SW.registerMore({ id: "logbook", label: "Logbook", desc: "Every plane that passed over home", open: Logbook.open, close: Logbook.close });
+  SW.registerMore({ id: "sky", label: "Sky", desc: "Stars, moon, the ISS and satellites tonight", open: Sky.open, close: Sky.close });
 })();

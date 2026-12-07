@@ -32,6 +32,7 @@
     if (r == null || Math.abs(r) < 150) return "level";
     return (r > 0 ? "↑ " : "↓ ") + fmtInt(Math.abs(r)) + " fpm";
   }
+  const sentence = (t) => t ? String(t).charAt(0) + String(t).slice(1).toLowerCase() : "";
   const fmtTime = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "—";
   function ago(sec) {
     if (sec == null) return "";
@@ -71,11 +72,11 @@
 
   // ------------------------------------------------------------------ state
   const TABS = [
-    { id: "wxmap", label: "WX MAP", icon: '<path d="M7 18a4 4 0 0 1-.6-8 6 6 0 0 1 11.4 1.4A3.5 3.5 0 0 1 17.5 18Z"/>' },
-    { id: "weather", label: "WEATHER", icon: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>' },
-    { id: "radar", label: "RADAR", icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l6-6"/>' },
-    { id: "list", label: "LIST", icon: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
-    { id: "more", label: "MORE", icon: '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>' },
+    { id: "wxmap", label: "WX map", icon: '<path d="M7 18a4 4 0 0 1-.6-8 6 6 0 0 1 11.4 1.4A3.5 3.5 0 0 1 17.5 18Z"/>' },
+    { id: "weather", label: "Weather", icon: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>' },
+    { id: "radar", label: "Radar", icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l6-6"/>' },
+    { id: "list", label: "List", icon: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
+    { id: "more", label: "More", icon: '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>' },
   ];
   const S = {
     cfg: null,
@@ -92,6 +93,7 @@
     dismissed: new Set(),
     milSeen: {},
   };
+  const PLANE_PATH = "M12 1.5l1.6 7.3 7.9 4.2v1.7l-7.9-2.2-.3 5.6 2.4 1.9v1.4L12 20.3l-3.7 1.1V20l2.4-1.9-.3-5.6-7.9 2.2V13l7.9-4.2z";
   const isMapTab = (t) => t === "wxmap" || t === "radar";
 
   // ------------------------------------------------------------------ tabs
@@ -469,7 +471,8 @@
       const a = S.area;
       pollBusy = true;
       try {
-        const d = await getJSON(`api/planes?lat=${a.lat.toFixed(4)}&lon=${a.lon.toFixed(4)}&r=${a.r.toFixed(1)}`);
+        const tr = S.tab === "radar" && S.rd.trails && !wide() ? 1 : 0;
+        const d = await getJSON(`api/planes?lat=${a.lat.toFixed(4)}&lon=${a.lon.toFixed(4)}&r=${a.r.toFixed(1)}&trails=${tr}`);
         S.planes = d.planes; S.planesAt = d.t; S.planesErr = d.error; S.planesSource = d.source; S.serverSkew = Date.now() / 1000 - d.now;
         S.areaR = d.r;
         onPlanes();
@@ -501,12 +504,12 @@
       return { key: "w" + col + Math.round(p.trk || 0), icon: L.divIcon({ className: "pl", html, iconSize: [14, 14], iconAnchor: [7, 7] }) };
     }
     const k = p.alt > 12000 ? 1.15 : 1;
-    const sz = Math.round(26 * k);
+    const sz = Math.round(26 * k), hit = 40, off = (hit - sz) / 2;      // 40 px tap area around the icon
     const ring = p.fol ? `<circle cx="12" cy="12" r="11" fill="none" stroke="#ffd24a" stroke-width="1.6"/>` : "";
     const showLb = S.rd.labels && !isWide && map.getZoom() >= 8;
-    const lb = showLb ? `<div class="lb" style="left:${sz - 2}px;color:${col}"><b>${esc(p.cs || p.reg || p.hex.toUpperCase())}</b>${esc(fmtAltShort(p))}</div>` : "";
-    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="transform:rotate(${p.trk || 0}deg)">${ring}<path d="M12 1.5l1.6 7.3 7.9 4.2v1.7l-7.9-2.2-.3 5.6 2.4 1.9v1.4L12 20.3l-3.7 1.1V20l2.4-1.9-.3-5.6-7.9 2.2V13l7.9-4.2z" fill="${col}" stroke="#000" stroke-width=".9" stroke-linejoin="round"/></svg>${lb}`;
-    return { key: [col, Math.round(p.trk || 0), sz, p.fol, sel, lb].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2] }) };
+    const lb = showLb ? `<div class="lb" style="left:${off + sz + 1}px;color:${col}"><b>${esc(p.cs || p.reg || p.hex.toUpperCase())}</b>${esc(fmtAltShort(p))}</div>` : "";
+    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="left:${off}px;top:${off}px;transform:rotate(${p.trk || 0}deg)">${ring}<path d="${PLANE_PATH}" fill="${col}" stroke="#000" stroke-width=".9" stroke-linejoin="round"/></svg>${lb}`;
+    return { key: [col, Math.round(p.trk || 0), sz, p.fol, sel, lb].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2] }) };
   }
   function renderPlanes() {
     if (!map || S.tab !== "radar") return;
@@ -534,8 +537,31 @@
       }
     }
     for (const [hx, m] of markers) if (!seen.has(hx)) { planeLayer.removeLayer(m.m); markers.delete(hx); }
+    declutter();
     const n = S.planes.length;
     msg(n ? "" : (S.planesErr ? "No data — " + S.planesErr : S.planesAt ? "Clear skies" : "Connecting…"));
+  }
+
+  // Hide labels that would overlap one already placed: emergency, military, followed and selected first, then nearest.
+  function declutter() {
+    if (!map || S.tab !== "radar") return;
+    const order = S.planes.filter((p) => markers.has(p.hex))
+      .sort((a, b) => (important(b) ? 1 : 0) - (important(a) ? 1 : 0) || a.dist - b.dist);
+    const placed = [];
+    for (const p of order) {
+      const el = markers.get(p.hex).m.getElement();
+      const lb = el && el.querySelector(".lb");
+      if (!lb) continue;
+      const pt = map.latLngToContainerPoint([p.lat, p.lon]);
+      const w = Math.max(40, (p.cs || p.reg || p.hex).length * 7.5) + 6;
+      const r = { x: pt.x + 12, y: pt.y - 14, w, h: 28 };
+      const icon = { x: pt.x - 13, y: pt.y - 13, w: 26, h: 26 };
+      const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+      const clash = placed.some((q) => hit(r, q));
+      lb.classList.toggle("hide", clash && !important(p));
+      if (!clash || important(p)) placed.push(r);
+      placed.push(icon);
+    }
   }
 
   // ---------- banners: emergencies stay until dismissed, new military planes show for 20 s (like the Pi)
@@ -548,8 +574,8 @@
     const p = em || mil;
     if (!p || !(S.tab === "radar" || S.tab === "list")) { b.hidden = true; return; }
     b.className = "banner " + (em ? "emerg" : "mil");
-    b.innerHTML = em ? `⚠ ${esc(p.emerg)} — ${esc(p.cs || p.reg || p.hex.toUpperCase())} squawking ${esc(p.sq)}, ${Math.round(p.dist)} mi ${compass(p.brg)}`
-                     : `✈ Military: ${esc(p.cs || p.reg || p.hex.toUpperCase())} ${esc(p.type || "")}, ${Math.round(p.dist)} mi ${compass(p.brg)}`;
+    b.innerHTML = em ? `⚠ ${esc(p.cs || p.reg || p.hex.toUpperCase())}: ${esc(sentence(p.emerg).toLowerCase())}, squawking ${esc(p.sq)}, ${Math.round(p.dist)} mi ${compass(p.brg)}`
+                     : `✈ Military ${esc(p.type || "aircraft")} ${esc(p.cs || p.reg || p.hex.toUpperCase())}, ${Math.round(p.dist)} mi ${compass(p.brg)}`;
     b.hidden = false;
     b.onclick = () => { S.dismissed.add(p.hex); b.hidden = true; openPlane(p.hex); };
   }
@@ -566,12 +592,12 @@
     }
     $("list").innerHTML = ps.map((p) => {
       const r = p.route, codes = r && r.orig && r.dest ? `${esc(r.orig.code)} → ${esc(r.dest.code)}` : "";
-      const sub = [codes, esc(p.type || ""), esc((r && r.airline) || p.owner || "")].filter(Boolean).join(" · ");
-      const tags = (p.emerg ? `<span class="tag e">${esc(p.emerg)}</span>` : "") + (p.mil ? '<span class="tag m">MIL</span>' : "") + (p.fol ? '<span class="tag f">★</span>' : "");
+      const sub = [esc(p.type || ""), esc((r && r.airline) || p.owner || "")].filter(Boolean).join(", ");
+      const tags = (p.emerg ? `<span class="tag e">${esc(sentence(p.emerg))}</span>` : "") + (p.mil ? '<span class="tag m">Military</span>' : "") + (p.fol ? '<span class="tag f">★</span>' : "");
       return `<button class="prow${p.emerg ? " emerg" : ""}${p.mil ? " mil" : ""}" data-hex="${esc(p.hex)}">
         <span class="bar" style="background:${altColor(p)}"></span>
-        <span style="min-width:0"><div class="cs">${esc(p.cs || p.reg || p.hex.toUpperCase())}${tags}</div><div class="sub">${sub || "&nbsp;"}</div></span>
-        <span class="nums"><div>${fmtAlt(p)}</div><div>${p.mph != null ? p.mph + " mph · " : ""}${p.dist.toFixed(1)} mi ${compass(p.brg)}</div></span>
+        <span style="min-width:0"><div class="cs">${esc(p.cs || p.reg || p.hex.toUpperCase())}${codes ? `<span class="rt">${codes}</span>` : ""}${tags}</div><div class="sub">${sub || "&nbsp;"}</div></span>
+        <span class="nums"><div>${fmtAlt(p)}</div><div>${p.dist.toFixed(1)} mi ${compass(p.brg)}</div></span>
       </button>`;
     }).join("");
   }
@@ -596,18 +622,21 @@
       let pct = null;
       if (r.orig.lat != null && r.dest.lat != null) {
         const a = haversine(r.orig.lat, r.orig.lon, p.lat, p.lon), b = haversine(p.lat, p.lon, r.dest.lat, r.dest.lon);
-        if (a + b > 0) pct = Math.round(100 * a / (a + b));
+        if (a + b > 0) pct = Math.max(0, Math.min(100, 100 * a / (a + b)));
       }
-      route = `<div class="d-route"><div><div class="ap">${esc(r.orig.code)}</div><div class="city">${esc(r.orig.city)}</div></div><div class="arrow">✈</div><div class="r"><div class="ap">${esc(r.dest.code)}</div><div class="city">${esc(r.dest.city)}</div></div></div>` +
-        (pct != null ? `<div class="prog"><div style="width:${pct}%"></div></div>` : "");
+      route = `<div class="route">
+        <div class="ap"><b>${esc(r.orig.code)}</b><span>${esc(r.orig.city)}</span></div>
+        <div class="flight" style="--p:${pct == null ? 50 : pct.toFixed(1)}%">
+          <i class="done"></i><i class="todo"></i><svg class="me" viewBox="0 0 24 24" width="22" height="22"><path transform="rotate(90 12 12)" d="${PLANE_PATH}"/></svg></div>
+        <div class="ap r"><b>${esc(r.dest.code)}</b><span>${esc(r.dest.city)}</span></div></div>`;
     }
     const h = S.cfg.home, dh = haversine(h.lat, h.lon, p.lat, p.lon);
     const cells = [
-      ["ALTITUDE", fmtAlt(p)], ["SPEED", p.mph != null ? p.mph + " mph" : "—"], ["HEADING", p.trk != null ? Math.round(p.trk) + "° " + compass(p.trk) : "—"],
-      ["CLIMB", fmtRate(p.rate)], ["SQUAWK", p.sq || "—"], ["FROM HOME", dh.toFixed(1) + " mi"],
-      ["TYPE", info.type || p.desc || p.type || "—"], ["REG", p.reg || info.reg || "—"], ["HEX", p.hex.toUpperCase()],
+      ["Altitude", fmtAlt(p)], ["Speed", p.mph != null ? p.mph + " mph" : "—"], ["Heading", p.trk != null ? Math.round(p.trk) + "° " + compass(p.trk) : "—"],
+      ["Climb", fmtRate(p.rate)], ["Squawk", p.sq || "—"], ["From home", dh.toFixed(1) + " mi"],
+      ["Type", info.type || p.desc || p.type || "—"], ["Registration", p.reg || info.reg || "—"], ["ICAO hex", p.hex.toUpperCase()],
     ];
-    $("sheet-body").innerHTML = `<div class="d-head"><div class="d-cs" style="color:${p.emerg ? "#ff6b6b" : p.mil ? "#ffaa00" : "inherit"}">${esc(p.cs || p.reg || p.hex.toUpperCase())}${p.emerg ? ` <span class="tag e">${esc(p.emerg)}</span>` : ""}${p.mil ? ' <span class="tag m">MILITARY</span>' : ""}</div>
+    $("sheet-body").innerHTML = `<div class="d-head"><div class="d-cs" style="color:${p.emerg ? "#ff6b6b" : p.mil ? "#ffaa00" : "inherit"}">${esc(p.cs || p.reg || p.hex.toUpperCase())}${p.emerg ? ` <span class="tag e">${esc(sentence(p.emerg))}</span>` : ""}${p.mil ? ' <span class="tag m">Military</span>' : ""}</div>
       <div class="d-air">${esc((r && r.airline) || info.owner || p.owner || "")}</div></div>
       ${route}
       ${photo ? `<img class="d-photo" src="${esc(photo)}" alt="Photo of ${esc(p.reg || p.hex)}" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
@@ -670,52 +699,83 @@
   }
   function renderWeather() {
     const w = S.weather;
-    if (!w) { $("wx").innerHTML = '<div class="empty">Loading weather…</div>'; return; }
+    if (!w) { $("wx").innerHTML = '<div class="empty">Loading the weather…</div>'; return; }
     const c = w.cond || {}, n = w.nws || {};
     const temp = c.temp != null ? c.temp : n.temp;
-    const cards = [];
+    const out = [];
     for (const a of w.alerts || []) {
-      cards.push(`<div class="card alert full"><h4>⚠ ${esc(a.event)}</h4><div>${esc(a.headline || "")}</div>
-        <details><summary>Details</summary><p>${esc(a.desc || "")}</p>${a.instr ? `<p><b>What to do:</b> ${esc(a.instr)}</p>` : ""}</details></div>`);
+      out.push(`<section class="wx-alert"><h3>${esc(a.event)}</h3><p>${esc(a.headline || "")}</p>
+        <details><summary>What it says</summary><p class="pre">${esc(a.desc || "")}</p>${a.instr ? `<p class="pre"><b>What to do.</b> ${esc(a.instr)}</p>` : ""}</details></section>`);
     }
     const trend = w.pressure_trend_3h;
-    const tArrow = trend == null ? "" : trend > 0.02 ? " ↑" : trend < -0.02 ? " ↓" : " →";
-    const kv = [
-      ["WIND", c.wind != null ? `${compass(c.wind_dir)} ${Math.round(c.wind)} mph${c.gust ? ", gusts " + Math.round(c.gust) : ""}` : n.wind || "—"],
-      ["HUMIDITY", c.humidity != null ? Math.round(c.humidity) + "%" : "—"],
-      ["DEW POINT", c.dewpt != null ? Math.round(c.dewpt) + "°" : "—"],
-      ["PRESSURE", c.pressure != null ? c.pressure.toFixed(2) + " in" + tArrow : "—"],
-      ["RAIN TODAY", c.precip_today != null ? c.precip_today.toFixed(2) + " in" : "—"],
-      ["RAIN RATE", c.precip_rate != null ? c.precip_rate.toFixed(2) + " in/h" : "—"],
+    const tWord = trend == null ? "" : trend > 0.02 ? ", rising" : trend < -0.02 ? ", falling" : ", steady";
+    const rows = [
+      ["Wind", c.wind != null ? `${compass(c.wind_dir)} ${Math.round(c.wind)} mph${c.gust ? `, gusts ${Math.round(c.gust)}` : ""}` : n.wind || "—"],
+      ["Humidity", c.humidity != null ? Math.round(c.humidity) + "%" : "—"],
+      ["Dew point", c.dewpt != null ? Math.round(c.dewpt) + "°" : "—"],
+      ["Pressure", c.pressure != null ? c.pressure.toFixed(2) + " in" + tWord : "—"],
+      ["Rain today", c.precip_today != null ? c.precip_today.toFixed(2) + " in" : "—"],
+      ["Rain rate", c.precip_rate != null ? c.precip_rate.toFixed(2) + " in/h" : "—"],
     ];
-    if (c.uv != null) kv.push(["UV INDEX", Math.round(c.uv)]);
-    const src = c.label ? `${esc(c.label)} · ${ago(w.now - (c.time || w.now))}` : (w.cond_error ? esc(w.cond_error) : "");
-    cards.push(`<div class="card"><h4>NOW${src ? " · " + src : ""}</h4>
-      <div class="now"><div class="big">${temp != null ? Math.round(temp) + "°" : "—"}</div>
-      <div><div class="cond">${esc(n.short || "")}</div>${c.feels != null ? `<div class="feels">Feels like ${Math.round(c.feels)}°</div>` : ""}</div></div>
-      <div class="kv">${kv.map(([k, v]) => `<div><b>${k}</b><span>${esc(v)}</span></div>`).join("")}</div></div>`);
-    if (w.hourly && w.hourly.length) {
-      cards.push(`<div class="card"><h4>NEXT 24 HOURS</h4><div class="hourly">${w.hourly.slice(0, 24).map((h) =>
-        `<div class="hr"><div class="t">${esc(new Date(h.t * 1000).toLocaleTimeString([], { hour: "numeric" }))}</div><div class="tp" style="color:${tempColor(h.temp)}">${h.temp != null ? Math.round(h.temp) + "°" : "—"}</div><div class="pp">${h.pop ? h.pop + "%" : "&nbsp;"}</div></div>`).join("")}</div></div>`);
-    }
-    if (w.daily && w.daily.length) {
-      cards.push(`<div class="card"><h4>FORECAST</h4>${w.daily.map((d) =>
-        `<div class="day"><div class="n">${esc(d.name)}</div><div class="s">${esc(d.short || "")}${d.pop ? `<i>${d.pop}%</i>` : ""}</div><div class="hl">${d.hi != null ? `<span style="color:${tempColor(d.hi)}">${Math.round(d.hi)}°</span>` : ""}<span class="lo">${d.lo != null ? Math.round(d.lo) + "°" : ""}</span></div></div>`).join("")}</div>`);
-    } else if (w.forecast && w.forecast.length) {
-      cards.push(`<div class="card"><h4>FORECAST</h4>${w.forecast.map((d) =>
-        `<div class="day"><div class="n">${esc(d.name)}</div><div class="s">${esc(d.short || "")}${d.pop ? `<i>${d.pop}%</i>` : ""}</div><div class="hl">${d.temp != null ? Math.round(d.temp) + "°" : ""}</div></div>`).join("")}</div>`);
+    if (c.uv != null) rows.push(["UV index", Math.round(c.uv)]);
+    const station = c.label ? `${esc(c.label)}, updated ${ago(w.now - (c.time || w.now))}` : (w.cond_error ? esc(w.cond_error) : "");
+    out.push(`<section class="wx-now">
+      <div class="now-top"><div class="now-t" style="--t:${tempColor(temp)}">${temp != null ? Math.round(temp) + "°" : "—"}</div>
+        <div class="now-c"><div class="cond">${esc(n.short || "")}</div>${c.feels != null ? `<div class="dim">Feels like ${Math.round(c.feels)}°</div>` : ""}</div></div>
+      <dl class="facts">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
+      ${station ? `<p class="foot">${station}</p>` : ""}</section>`);
+    if (w.hourly && w.hourly.length > 1) out.push(`<section class="wx-hours"><h3>Next 24 hours</h3><div class="hours-scroll">${hourlyChart(w.hourly.slice(0, 25))}</div></section>`);
+    const days = (w.daily || []).length ? w.daily : (w.forecast || []).map((d) => ({ name: d.name, hi: d.day ? d.temp : null, lo: d.day ? null : d.temp, short: d.short, pop: d.pop }));
+    if (days.length) {
+      const all = days.flatMap((d) => [d.hi, d.lo]).filter((v) => v != null);
+      const lo = Math.min(...all), hi = Math.max(...all), span = Math.max(1, hi - lo);
+      out.push(`<section class="wx-days"><h3>Forecast</h3>${days.map((d) => {
+        const a = d.lo != null ? d.lo : d.hi, b = d.hi != null ? d.hi : d.lo;
+        const l = (a - lo) / span * 100, r = (b - lo) / span * 100;
+        return `<div class="day"><div class="n">${esc(d.name)}</div>
+          <div class="s">${esc(d.short || "")}${d.pop ? `<span class="pop">${d.pop}%</span>` : ""}</div>
+          <div class="lo">${d.lo != null ? Math.round(d.lo) + "°" : ""}</div>
+          <div class="rng"><i style="left:${l}%;width:${Math.max(2, r - l)}%;background:linear-gradient(90deg,${tempColor(a)},${tempColor(b)})"></i></div>
+          <div class="hi">${d.hi != null ? Math.round(d.hi) + "°" : ""}</div></div>`;
+      }).join("")}</section>`);
     }
     const m = w.moon || {};
-    cards.push(`<div class="card"><h4>SUN &amp; MOON</h4><div class="sky">
-      <div><div class="dim">Sunrise</div><div class="b">${fmtTime(w.sun && w.sun.rise)}</div></div>
-      <div><div class="dim">Sunset</div><div class="b">${fmtTime(w.sun && w.sun.set)}</div></div>
-      <div><div class="dim">Moon</div><div class="b">${esc(m.name || "—")}</div><div class="dim">${m.illum != null ? Math.round(m.illum * 100) + "% lit" : ""}</div></div></div></div>`);
+    out.push(`<section class="wx-sky"><h3>Sun and moon</h3><dl class="facts three">
+      <div><dt>Sunrise</dt><dd>${fmtTime(w.sun && w.sun.rise)}</dd></div>
+      <div><dt>Sunset</dt><dd>${fmtTime(w.sun && w.sun.set)}</dd></div>
+      <div><dt>Moon</dt><dd>${esc(m.name || "—")}${m.illum != null ? `<small>${Math.round(m.illum * 100)}% lit</small>` : ""}</dd></div></dl></section>`);
     const faa = Object.entries(w.faa || {});
     if (faa.length) {
-      cards.push(`<div class="card"><h4>AIRPORT DELAYS (FAA)</h4>${faa.map(([code, msgs]) =>
-        `<div class="day" style="grid-template-columns:52px 1fr"><div class="n">${esc(code)}</div><div class="s">${msgs.map(esc).join("<br>")}</div></div>`).join("")}</div>`);
+      out.push(`<section class="wx-faa"><h3>Airport delays</h3>${faa.map(([code, msgs]) =>
+        `<div class="faa"><b>${esc(code)}</b><span>${msgs.map(esc).join("<br>")}</span></div>`).join("")}<p class="foot">From the FAA</p></section>`);
     }
-    $("wx").innerHTML = cards.join("");
+    $("wx").innerHTML = out.join("");
+  }
+  // 24-hour temperature curve with rain-chance bars under it (one column per hour)
+  function hourlyChart(hs) {
+    const col = 34, W = hs.length * col, H = 170, top = 34, curveH = 70, barTop = 128, barH = 22;
+    const temps = hs.map((h) => h.temp).filter((t) => t != null);
+    const tmin = Math.min(...temps), tmax = Math.max(...temps), ts = Math.max(1, tmax - tmin);
+    const x = (i) => i * col + col / 2, y = (t) => top + (1 - (t - tmin) / ts) * curveH;
+    const pts = hs.map((h, i) => h.temp == null ? null : [x(i), y(h.temp)]).filter(Boolean);
+    const path = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join("");
+    const area = path + `L${pts[pts.length - 1][0].toFixed(1)} ${top + curveH + 8}L${pts[0][0].toFixed(1)} ${top + curveH + 8}Z`;
+    let g = `<defs><linearGradient id="tg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${tempColor(tmax)}" stop-opacity=".28"/><stop offset="1" stop-color="${tempColor(tmin)}" stop-opacity="0"/></linearGradient></defs>`;
+    g += `<path d="${area}" fill="url(#tg)"/><path d="${path}" fill="none" stroke="var(--text)" stroke-width="2" stroke-linejoin="round"/>`;
+    hs.forEach((h, i) => {
+      const d = new Date(h.t * 1000), hr = d.getHours();
+      if (i % 3 === 0 && h.temp != null) {
+        g += `<circle cx="${x(i)}" cy="${y(h.temp)}" r="3" fill="${tempColor(h.temp)}"/>`;
+        g += `<text x="${x(i)}" y="${y(h.temp) - 10}" class="ct">${Math.round(h.temp)}°</text>`;
+      }
+      const ph = (h.pop || 0) / 100 * barH;
+      if (ph > 0) g += `<rect x="${x(i) - 9}" y="${barTop + barH - ph}" width="18" height="${ph}" rx="2" class="cb"/>`;
+      if (i % 3 === 0) {
+        g += `<text x="${x(i)}" y="${H - 6}" class="cx">${i === 0 ? "Now" : (hr % 12 || 12) + (hr < 12 ? "a" : "p")}</text>`;
+        if (h.pop >= 10) g += `<text x="${x(i)}" y="${barTop - 4}" class="cp">${h.pop}%</text>`;
+      }
+    });
+    return `<svg class="hours" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Temperature and chance of rain for the next 24 hours">${g}</svg>`;
   }
 
   // ------------------------------------------------------------------ more
@@ -725,9 +785,9 @@
   function registerMore(v) { moreViews.push(v); if (S.tab === "more" && !openMore) renderMore(); }
   function renderMore() {
     if (openMore) { closeMoreView(); }
-    $("more").innerHTML = moreViews.map((v) => `<button class="item" data-more="${esc(v.id)}">${esc(v.label)} <span class="soon">${esc(v.desc || "")}</span></button>`).join("") + `
-      <a href="classic">Classic screen <span class="soon">the Pi's display, streamed</span></a>
-      <div class="card"><h4>INSTALL</h4><div class="dim">On iPhone: Share → Add to Home Screen. On Android: ⋮ → Add to Home screen. It opens full screen like an app.</div></div>`;
+    $("more").innerHTML = `<nav class="menu">${moreViews.map((v) => `<button class="item" data-more="${esc(v.id)}"><b>${esc(v.label)}</b><span>${esc(v.desc || "")}</span><i>›</i></button>`).join("")}
+      <a class="item" href="classic"><b>Classic screen</b><span>The Pi's own display, streamed</span><i>›</i></a></nav>
+      <p class="tip"><b>Use it like an app.</b> On iPhone, tap Share, then Add to Home Screen. On Android, open the ⋮ menu and choose Add to Home screen.</p>`;
   }
   function openMoreView(id) {
     const v = moreViews.find((x) => x.id === id);
@@ -748,7 +808,8 @@
       const age = S.planesAt ? Date.now() / 1000 - (S.serverSkew || 0) - S.planesAt : null;
       const ok = !S.planesErr && age != null && age < 20;
       dot.className = "dot " + (ok ? "ok" : S.planesAt || S.planesErr ? "bad" : "");
-      txt.textContent = S.planesErr ? S.planesErr : S.planesSource ? `${S.planesSource} · ${Math.round(age || 0)}s` : "";
+      txt.textContent = S.planesErr ? S.planesErr : S.planesSource ? `${Math.round(age || 0)}s ago` : "";
+      txt.title = S.planesSource ? "Positions from " + S.planesSource : "";
     } else if (S.tab === "weather" && S.weather) {
       const c = S.weather.cond;
       dot.className = "dot " + (c ? "ok" : "bad");
@@ -787,6 +848,7 @@
     if (!S.cfg.layers.sat_times) setTimeout(refreshSatTimes, 20000);
     initMap();
     map.on("zoomend", () => { if (S.tab === "radar") renderPlanes(); });
+    map.on("moveend", declutter);
     showTab(S.tab);
     updatePlaceName();
   }

@@ -1,15 +1,19 @@
 """Web mode (Docker / headless server): the screen streamed to browsers, their clicks sent back as touches."""
+import gzip
 import io
 import json
 import queue
 import threading
 import time
+import zlib
 
 import pygame
 
 from .config import FONT_DIR, HAVE_DEJAVU, SCREEN_H, SCREEN_W
 
 
+GZIP_TYPES = {"application/json", "text/html", "text/javascript", "text/css", "image/svg+xml",
+              "application/manifest+json"}
 WEB_FPS = 10                  # most frames per second sent to browsers
 WEB_JPEG_QUALITY = 80         # quality of the frames sent to browsers (1-95)
 
@@ -83,11 +87,27 @@ class WebDisplay:
             def log_message(self, *a):          # keep the journal quiet
                 pass
 
-            def _send(self, code, body, ctype):
+            def _send(self, code, body, ctype, cache="no-store", etag=None):
+                if etag and self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)               # the phone already has this file
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                gz = (len(body) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "")
+                      and ctype.split(";")[0] in GZIP_TYPES)
+                if gz:                                    # JSON and text shrink ~5x: kinder to cellular data
+                    body = gzip.compress(body, 5)
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache)
+                if gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                if etag:
+                    self.send_header("ETag", etag)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -101,7 +121,10 @@ class WebDisplay:
                 elif api is not None and path not in ("/healthz", "/snapshot.jpg", "/stream.mjpg") \
                         and api.static(path) is not None:
                     body, ctype = api.static(path)
-                    self._send(200, body, ctype)
+                    etag = '"%08x"' % zlib.crc32(body)
+                    # vendored libraries and fonts never change between releases; our own files are revalidated
+                    cache = "public, max-age=604800" if path.startswith("/vendor/") else "no-cache"
+                    self._send(200, body, ctype, cache=cache, etag=etag)
                 elif path == "/healthz":
                     self._send(200, b"ok\n", "text/plain")
                 elif path == "/snapshot.jpg":

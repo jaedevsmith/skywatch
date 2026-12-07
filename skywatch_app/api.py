@@ -171,6 +171,7 @@ class WebApi:
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return 400, {"error": "bad lat/lon"}
         nm = min(250, max(5, math.ceil(r_mi * NM_PER_MI / 5) * 5))
+        want_trails = q.get("trails", "1") != "0"
         if self.app.args.demo:                # demo: the App's fake fleet around home
             planes, trails = self._demo()
             source, t, error = "demo", time.time(), None
@@ -191,7 +192,7 @@ class WebApi:
             q2["route"] = self.route_of(p["cs"])
             info = self.app.lookups.aircraft.get(p["hex"]) or {}
             q2["photo"] = info.get("photo")
-            q2["trail"] = list(trails.get(p["hex"], ()))
+            q2["trail"] = list(trails.get(p["hex"], ())) if want_trails else []
             out.append(q2)
         out.sort(key=lambda p: p["dist"])
         for p in out[:LOOKUPS_PER_POLL]:          # routes/photos for the nearest planes

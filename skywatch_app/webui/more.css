@@ -22,7 +22,7 @@
 .sh-row.stale .cs { color: var(--dim); }
 .sh-row.sel { border-color: var(--accent); }
 .sh-live { color: var(--good); }
-.sh-mk { position: relative; }
+/* .sh-mk markers keep Leaflet's own absolute positioning (never override it) */
 .sh-mk svg { position: absolute; left: 0; top: 0; overflow: visible; filter: drop-shadow(0 0 1px #000); }
 .sh-lb {
   position: absolute; left: 32px; top: 12px; white-space: nowrap; font-size: 12px; font-weight: 700; color: var(--text);
@@ -83,7 +83,7 @@
 .lb-bar.today .d { color: var(--text); font-weight: 700; }
 .lb-rec { padding: 7px 0; border-bottom: 1px solid var(--line); }
 .lb-rec:last-child { border-bottom: 0; }
-.lb-rec .k { font-size: 11px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; color: var(--dim); }
+.lb-rec .k { font-size: 13px; color: var(--dim); }
 .lb-rec .v { margin-top: 2px; font-weight: 700; overflow-wrap: anywhere; }
 .lb-rec .v .dim { font-weight: 400; }
 .lb-type { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 4px 0; }
@@ -123,3 +123,6 @@
   .sw-sky { grid-template-columns: auto minmax(260px, 1fr); align-items: start; }
   .sky-box { width: min(clamp(240px, var(--sw-avail), 620px), 55vw); max-width: none; margin: 0; }
 }
+
+/* spacing for status tags next to a name */
+.sw-follow .tag { margin-left: 8px; vertical-align: 2px; }
