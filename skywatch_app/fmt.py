@@ -4,7 +4,7 @@ import time
 import pygame
 
 from . import config
-from .config import BIG_CATEGORIES, BIG_TYPES, BIG_TYPE_PREFIXES, DN, KT_TO_MPH, UP, WIDE_MI
+from .config import BIG_CATEGORIES, BIG_TYPES, BIG_TYPE_PREFIXES, DN, HELI_CATEGORIES, HELI_TYPES, KT_TO_MPH, UP, WIDE_MI
 
 
 # ------------------------------------------------------------------ formatting
@@ -31,6 +31,11 @@ def is_big(p):
     """Airliner-sized (or a big military type), going by emitter category or type code."""
     t = (p.get("type") or "").upper()
     return p.get("category") in BIG_CATEGORIES or t in BIG_TYPES or bool(t and t.startswith(BIG_TYPE_PREFIXES))
+
+
+def is_heli(p):
+    """Helicopter, going by emitter category (A7) or ICAO type code."""
+    return p.get("category") in HELI_CATEGORIES or (p.get("type") or "").upper() in HELI_TYPES
 
 
 def wide_view():

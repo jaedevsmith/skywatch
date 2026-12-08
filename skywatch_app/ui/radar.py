@@ -10,7 +10,7 @@ from ..geo import cardinal
 from ..fmt import alt_color, alt_text_color, fmt_alt, label_of, wide_view
 from ..state import GOLD, STAR, UI
 from ..satellites import HAVE_SGP4
-from .common import PLANE_SHAPE
+from .common import draw_parts, shape_parts
 
 
 class RadarTab:
@@ -68,18 +68,18 @@ class RadarTab:
                 pygame.draw.lines(scr, dark, False, pts, 2)
             x, y = m.project(p["lat"], p["lon"])
             k = 1.5 if p["alt"] and p["alt"] > 12000 else 1.25
-            offs = self._shape_cache.get((p["track"] or 0, k))    # rotated icon outline for this heading
+            shape = shape_parts(p)                                  # airplane or helicopter
+            ck = (p["track"] or 0, k, id(shape))
+            offs = self._shape_cache.get(ck)                        # rotated icon outline for this heading
             if offs is None:
                 th = math.radians(p["track"] or 0)
                 c, s = math.cos(th), math.sin(th)
-                offs = [((px * c - py * s) * k, (px * s + py * c) * k) for px, py in PLANE_SHAPE]
+                offs = [[((px * c - py * s) * k, (px * s + py * c) * k) for px, py in part] for part in shape]
                 if len(self._shape_cache) >= 5000:
                     self._shape_cache.clear()
-                self._shape_cache[(p["track"] or 0, k)] = offs
-            poly = [(x + ox, y + oy) for ox, oy in offs]
+                self._shape_cache[ck] = offs
             fill = EMERG if p["emerg"] else (MIL if p["mil"] else col)
-            pygame.draw.polygon(scr, fill, poly)
-            pygame.draw.polygon(scr, (0, 0, 0), poly, 1)
+            draw_parts(scr, [[(x + ox, y + oy) for ox, oy in part] for part in offs], fill)
             if p["hex"] == sel:
                 pygame.draw.circle(scr, (255, 255, 255), (int(x), int(y)), 22, 2)
             lb = self.text(label_of(p), "xs", GOLD if self.followed(p) else TEXT, (x + 17, y - 15))

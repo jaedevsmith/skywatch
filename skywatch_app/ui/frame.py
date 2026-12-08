@@ -18,7 +18,6 @@ from ..config import (
     HOME_LAT,
     HOME_LON,
     HOME_NAME,
-    LOCAL_RANGE_MI,
     MIL,
     MIL_BANNER_SECONDS,
     PANEL,
@@ -32,7 +31,7 @@ from ..config import (
 )
 from ..geo import cardinal, haversine_mi
 from ..fmt import fmt_alt, fmt_clock, label_of
-from ..state import CENTER, GOLD, STAR, UI, set_center, set_range
+from ..state import CENTER, GOLD, STAR, UI, set_center
 from ..aircraft import poll_every, route_progress
 from .common import TABS, TAB_LABELS
 
@@ -233,15 +232,13 @@ class Frame:
             self.hit(r, lambda v=v: self.open_tab(v))
 
     def open_tab(self, v):
-        """RADAR and LIST are for local planes: tapping either one snaps back to home at LOCAL_RANGE_MI.
-        (Not while auto-tracking a followed plane; the map belongs to that plane until it lands or you STOP.)"""
+        """RADAR and LIST are for local planes: tapping either one re-centers on home, keeping the range
+        (zoom) you last set. (Not while auto-tracking a followed plane; the map belongs to that plane until it lands or you STOP.)"""
         self.view = v
         if v in ("radar", "list") and not self.track:
             if (CENTER["lat"], CENTER["lon"]) != (HOME_LAT, HOME_LON):
                 set_center(HOME_LAT, HOME_LON, HOME_NAME)
                 self.selected = None
-            if config.RANGE_MI != LOCAL_RANGE_MI:
-                set_range(LOCAL_RANGE_MI)
             self.move_mode = False
 
     def draw_banner(self, alerts, now):

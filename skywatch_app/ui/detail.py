@@ -7,7 +7,7 @@ from ..geo import cardinal
 from ..fmt import alt_text_color, fmt_alt, fmt_speed, label_of
 from ..state import GOLD, STAR, STAR_OPEN
 from ..aircraft import route_plausible, route_progress
-from .common import PLANE_SHAPE
+from .common import shape_parts
 
 
 class DetailTab:
@@ -120,8 +120,8 @@ class DetailTab:
             scr.blit(img, img.get_rect(center=prect.center))
         else:
             pygame.draw.rect(scr, PANEL, prect, border_radius=10)
-            silhouette = [(prect.centerx + px * 6, prect.centery + py * 6) for px, py in PLANE_SHAPE]
-            pygame.draw.polygon(scr, PANEL2, silhouette)
+            for part in shape_parts(p):          # airplane or helicopter silhouette
+                pygame.draw.polygon(scr, PANEL2, [(prect.centerx + px * 6, prect.centery + py * 6) for px, py in part])
             self.text("No photo", "s", DIM, (prect.centerx, prect.bottom - 14), "midbottom")
         info = self.lookups.aircraft.get(p["hex"]) or {}
         lines = [

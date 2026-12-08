@@ -9,7 +9,7 @@ HOME_NAME = "Home"
 
 RANGE_MI = 25                 # starting range; change it on screen with the - / + buttons
 RANGE_STEPS = [10, 15, 25, 30, 40, 50, 58, 75, 100, 150, 200, 285]   # 58 mi = 50 nm; 285 mi = the feeds' 250 nm limit
-LOCAL_RANGE_MI = 58           # tapping the RADAR or LIST tab snaps back to home at this range (58 mi = 50 nm)
+LOCAL_RANGE_MI = 58           # "near home" distance for followed planes and the web's local feed (58 mi = 50 nm)
 WIDE_MI = 100                 # past this range: airliners and important planes only, drawn small, no labels
 WIDE_FPS = 8                  # frame-rate cap at wide range (keeps a Pi 3 responsive with hundreds of planes)
 LOG_MAX_MI = 100              # the logbook only records planes within this distance of home
@@ -19,6 +19,15 @@ BIG_TYPE_PREFIXES = ("A19", "A20", "A21", "A22", "A30", "A31", "A32", "A33", "A3
                      "E17", "E19", "E29", "E75", "CRJ", "DH8D", "AT7", "AT4", "MD8", "MD9", "MD11", "DC10")
 BIG_TYPES = {"C17", "C5", "C5M", "KC10", "KC46", "K35R", "K35E", "B52", "E3TF", "E3CF", "E6", "P8", "C130",
              "C30J", "A400", "IL76", "A124", "C2", "R135", "E8", "VC25"}   # exact codes (C17 != C172)
+HELI_CATEGORIES = {"A7"}      # ADS-B emitter category: rotorcraft
+HELI_TYPES = {   # ICAO type codes for helicopters, for the many that don't send category A7
+    "R22", "R44", "R66", "B06", "B06T", "B47G", "B47J", "B204", "B205", "B206", "B212", "B214", "B222", "B230",
+    "B407", "B412", "B427", "B429", "B430", "B505", "B525", "UH1", "UH1Y", "H1", "AH1", "H60", "S70", "S61",
+    "S61R", "S64", "S76", "S92", "H47", "H53", "H53S", "H64", "H72", "H500", "H269", "H160", "H175", "MD52",
+    "MD60", "MD90", "EC20", "EC25", "EC30", "EC35", "EC45", "EC55", "EC75", "EC155", "AS32", "AS3B", "AS50",
+    "AS55", "AS65", "AS350", "BK17", "A109", "A119", "A129", "A139", "A149", "A169", "A189", "AW09", "NH90",
+    "EH10", "LYNX", "PUMA", "GAZL", "ALO3", "ALH", "MI8", "MI17", "MI24", "MI26", "MI28", "KA27", "KA32", "KA52",
+    "EN28", "EN48", "HUCO", "SCHW", "CABR", "G2CA", "EXEC", "MM16", "H2", "H25", "H46", "H58", "TH57", "TH73"}
 
 # One-tap presets on the location screen (Home is always first). Add your own: (name, lat, lon)
 PLACES = [

@@ -94,6 +94,9 @@
     milSeen: {},
   };
   const PLANE_PATH = "M12 1.5l1.6 7.3 7.9 4.2v1.7l-7.9-2.2-.3 5.6 2.4 1.9v1.4L12 20.3l-3.7 1.1V20l2.4-1.9-.3-5.6-7.9 2.2V13l7.9-4.2z";
+  // top-down helicopter (same shape as the Pi screen): cabin, tail boom, stabilizer, crossed main rotor
+  const HELI_PATHS = "M12 3L15 4L16.4 7L16.4 11L15 14L13.2 15.2L10.8 15.2L9 14L7.6 11L7.6 7L9 4Z|M10.8 14.5L13.2 14.5L12.9 22.5L11.1 22.5Z|M8.4 20L15.6 20L15.6 22L8.4 22Z|M3.15 1.85L19.15 17.85L20.85 16.15L4.85 0.15Z|M19.15 0.15L3.15 16.15L4.85 17.85L20.85 1.85Z".split("|");
+  const iconPaths = (p, attrs) => (p.heli ? HELI_PATHS : [PLANE_PATH]).map((d) => `<path d="${d}" ${attrs}/>`).join("");
   const isMapTab = (t) => t === "wxmap" || t === "radar";
 
   // ------------------------------------------------------------------ tabs
@@ -508,8 +511,8 @@
     const ring = p.fol ? `<circle cx="12" cy="12" r="11" fill="none" stroke="#ffd24a" stroke-width="1.6"/>` : "";
     const showLb = S.rd.labels && !isWide && map.getZoom() >= 8;
     const lb = showLb ? `<div class="lb" style="left:${off + sz + 1}px;color:${col}"><b>${esc(p.cs || p.reg || p.hex.toUpperCase())}</b>${esc(fmtAltShort(p))}</div>` : "";
-    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="left:${off}px;top:${off}px;transform:rotate(${p.trk || 0}deg)">${ring}<path d="${PLANE_PATH}" fill="${col}" stroke="#000" stroke-width=".9" stroke-linejoin="round"/></svg>${lb}`;
-    return { key: [col, Math.round(p.trk || 0), sz, p.fol, sel, lb].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2] }) };
+    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="left:${off}px;top:${off}px;transform:rotate(${p.trk || 0}deg)">${ring}${iconPaths(p, `fill="${col}" stroke="#000" stroke-width=".9" stroke-linejoin="round"`)}</svg>${lb}`;
+    return { key: [col, Math.round(p.trk || 0), sz, p.fol, sel, lb, p.heli ? 1 : 0].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2] }) };
   }
   function renderPlanes() {
     if (!map || S.tab !== "radar") return;

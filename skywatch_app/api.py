@@ -19,7 +19,7 @@ from .config import (
     SHOW_GROUND, SOURCES, TILE_LAYERS, MAP_CREDIT, WARN_WMS, WX_CREDIT, WX_RADAR_BACKUP_CREDIT,
     WX_RADAR_BACKUP_WMS, WX_RADAR_URL, WX_SAT_URL, WIDE_MI,
 )
-from .fmt import is_big
+from .fmt import is_big, is_heli
 from .geo import bearing_deg, haversine_mi
 from .state import is_followed_raw
 
@@ -188,6 +188,7 @@ class WebApi:
             q2["brg"] = round(bearing_deg(lat, lon, p["lat"], p["lon"]), 1)
             q2["fol"] = is_followed_raw(p["reg"], p["hex"])
             q2["big"] = is_big({"category": p["cat"], "type": p["type"]})
+            q2["heli"] = is_heli({"category": p["cat"], "type": p["type"]})
             q2["mph"] = round(p["gs"] * KT_TO_MPH) if isinstance(p["gs"], (int, float)) else None
             q2["route"] = self.route_of(p["cs"])
             info = self.app.lookups.aircraft.get(p["hex"]) or {}

@@ -1,10 +1,11 @@
 """Shared drawing helpers (text, buttons, toasts) and plane filtering."""
+import math
 import time
 
 import pygame
 
 from ..config import ACCENT, ARROW, BG, DIM, ELL, GRID, PANEL2, SCREEN_H, SCREEN_W, TEXT
-from ..fmt import fmt_clock, fmt_duration, is_big, wide_view
+from ..fmt import fmt_clock, fmt_duration, is_big, is_heli, wide_view
 from ..state import CAT_GROUPS, FILT, GOLD, save_settings
 from ..aircraft import route_plausible
 
@@ -12,6 +13,39 @@ from ..aircraft import route_plausible
 # ------------------------------------------------------------------ the app
 PLANE_SHAPE = [(0, -10), (1.5, -7), (2, -2), (10, 2), (10, 4), (2, 2.5), (1.5, 7), (5, 9.5), (5, 11),
                (0, 10), (-5, 11), (-5, 9.5), (-1.5, 7), (-2, 2.5), (-10, 4), (-10, 2), (-2, -2), (-1.5, -7)]
+
+
+def _blade(x0, y0, x1, y1, w=0.9):
+    """A rotor blade: a thin quad from (x0, y0) to (x1, y1), w wide each side of the line."""
+    dx, dy = x1 - x0, y1 - y0
+    n = math.hypot(dx, dy)
+    nx, ny = -dy / n * w, dx / n * w
+    return [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)]
+
+
+# Top-down helicopter, same frame as PLANE_SHAPE (nose up, about +-10). Parts are drawn in order, so the
+# crossed main rotor lands on top of the cabin.
+HELI_SHAPE = [
+    [(0, -9), (3, -8), (4.4, -5), (4.4, -1), (3, 2), (1.2, 3.2), (-1.2, 3.2), (-3, 2),
+     (-4.4, -1), (-4.4, -5), (-3, -8)],                                          # cabin
+    [(-1.2, 2.5), (1.2, 2.5), (0.9, 10.5), (-0.9, 10.5)],                        # tail boom
+    [(-3.6, 8), (3.6, 8), (3.6, 10), (-3.6, 10)],                                # tail stabilizer
+    _blade(-8, -11, 8, 5, 1.2), _blade(8, -11, -8, 5, 1.2),                      # main rotor
+]
+PLANE_PARTS = [PLANE_SHAPE]
+
+
+def shape_parts(p):
+    """The icon outline(s) for this aircraft: a helicopter or the airplane."""
+    return HELI_SHAPE if is_heli(p) else PLANE_PARTS
+
+
+def draw_parts(scr, parts, fill, edge=(0, 0, 0)):
+    for poly in parts:
+        pygame.draw.polygon(scr, fill, poly)
+        pygame.draw.polygon(scr, edge, poly, 1)
+
+
 TABS = ["wxmap", "weather", "radar", "list", "ships", "follow", "log", "sky"]   # bottom bar, left to right
 VIEWS = TABS + ["detail"]
 PLANE_VIEWS = {"radar", "list", "follow", "sky", "detail", "places"}   # screens that show live planes     # DETAIL opens by tapping a plane on the radar or list; no tab of its own
@@ -22,6 +56,8 @@ class Common:
     """Shared drawing helpers (text, buttons, toasts) and plane filtering. Mixed into App (app.py)."""
 
     def plane_group(self, p):
+        if is_heli(p):
+            return "heli"
         for key, _, codes in CAT_GROUPS:
             if codes and p.get("category") in codes:
                 return key
