@@ -19,6 +19,7 @@ import time
 from .config import FRONTS_MAX_AGE_H, FRONTS_REFRESH_S, FRONTS_URLS
 
 FRONT_KINDS = ("COLD", "WARM", "STNRY", "OCFNT", "TROF")
+SHOWN_KINDS = ("COLD", "WARM", "STNRY", "OCFNT")
 _PT = re.compile(r"^\d{7}$")         # LLLllll: lat and west longitude, tenths of a degree
 
 
@@ -65,7 +66,8 @@ def parse_codsus(text):
                     pending_mb = int(t)
             elif _PT.match(t):
                 cur["pts"].append(_pt(t))
-    out["fronts"] = [f for f in out["fronts"] if len(f["pts"]) >= 2]
+    # troughs (TROF) are parsed but not shown: only real fronts go on the map
+    out["fronts"] = [f for f in out["fronts"] if len(f["pts"]) >= 2 and f["kind"] in SHOWN_KINDS]
     return out
 
 
