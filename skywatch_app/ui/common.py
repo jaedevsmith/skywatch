@@ -23,26 +23,42 @@ def _blade(x0, y0, x1, y1, w=0.9):
     return [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)]
 
 
-# Top-down helicopter, same frame as PLANE_SHAPE (nose up, about +-10). Parts are drawn in order, so the
-# crossed main rotor lands on top of the cabin.
-HELI_SHAPE = [
-    [(0, -9), (3, -8), (4.4, -5), (4.4, -1), (3, 2), (1.2, 3.2), (-1.2, 3.2), (-3, 2),
-     (-4.4, -1), (-4.4, -5), (-3, -8)],                                          # cabin
-    [(-1.2, 2.5), (1.2, 2.5), (0.9, 10.5), (-0.9, 10.5)],                        # tail boom
-    [(-3.6, 8), (3.6, 8), (3.6, 10), (-3.6, 10)],                                # tail stabilizer
-    _blade(-8, -11, 8, 5, 1.2), _blade(8, -11, -8, 5, 1.2),                      # main rotor
-]
-PLANE_PARTS = [PLANE_SHAPE]
+def _ellipse(cx, cy, rx, ry, n=18, a0=0.0, a1=2 * math.pi):
+    return [(cx + rx * math.cos(a0 + (a1 - a0) * i / n), cy + ry * math.sin(a0 + (a1 - a0) * i / n))
+            for i in range(n + (0 if a1 - a0 >= 2 * math.pi else 1))]
 
 
-def shape_parts(p):
-    """The icon outline(s) for this aircraft: a helicopter or the airplane."""
-    return HELI_SHAPE if is_heli(p) else PLANE_PARTS
+def _shift(parts, dx, dy):
+    return [[(x + dx, y + dy) for x, y in p] for p in parts]
 
 
-def draw_parts(scr, parts, fill, edge=(0, 0, 0)):
-    for poly in parts:
-        pygame.draw.polygon(scr, fill, poly)
+# Side-view helicopter, nose to the right, about +-10 like PLANE_SHAPE. It isn't rotated by heading (a side
+# view can't point north); it faces right when heading east-ish and is mirrored when heading west-ish.
+# Parts are drawn in order; HELI_WINDOW goes on last in a dark color.
+HELI_SHAPE = _shift([
+    [(-10.6, -5.4), (-8.9, -5.4), (-8.4, -1.2), (-10.6, -0.4)],                  # tail fin
+    [(-1.5, -3.4), (-9.6, -2.3), (-9.6, -0.5), (-1.5, 0.9)],                     # tail boom
+    _ellipse(-9.4, -4.6, 2.1, 2.1, 12),                                         # tail rotor disc
+    [(-0.6, 1.4), (0.5, 1.4), (-0.4, 4.2), (-1.5, 4.2)],                          # skid struts
+    [(4.3, 1.4), (5.4, 1.4), (6.1, 4.2), (5.0, 4.2)],
+    [(-3.4, 3.9), (6.6, 3.9), (7.6, 2.9), (8.2, 3.4), (7.0, 5.1), (-3.4, 5.1)],   # skid, upturned toe
+    [(1.1, -7.4), (2.5, -7.4), (2.5, -4.3), (1.1, -4.3)],                         # mast
+    [(-9.2, -8.7), (12.2, -8.7), (12.2, -7.2), (-9.2, -7.2)],                     # main rotor
+    _ellipse(2.4, -1.4, 5.6, 3.9, 20),                                          # cabin bubble
+], -0.8, 1.8)
+HELI_WINDOW = _shift([_ellipse(3.4, -2.0, 3.2, 2.4, 10, -math.pi / 2, math.pi / 2.6) + [(3.4, -0.4)]],
+                     -0.8, 1.8)[0]
+def heli_parts(p, k=1.0):
+    """The helicopter's parts (window last) scaled by k, mirrored to face its direction of travel."""
+    flip = -1 if 180 < (p.get("track") or 0) % 360 < 360 else 1
+    return [[(x * k * flip, y * k) for x, y in part] for part in HELI_SHAPE + [HELI_WINDOW]]
+
+
+def draw_parts(scr, parts, fill, edge=(0, 0, 0), window=False):
+    """Draw icon parts filled; with window=True the last part is the helicopter's dark window."""
+    for i, poly in enumerate(parts):
+        win = window and i == len(parts) - 1
+        pygame.draw.polygon(scr, (20, 30, 45) if win else fill, poly)
         pygame.draw.polygon(scr, edge, poly, 1)
 
 

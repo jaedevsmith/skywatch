@@ -386,6 +386,7 @@ DEMO_FLEET = [
     ("N52TX", "C172", "N52TX", "Cessna 172S", None, None, None),
     ("N818PA", "PA28", "N818PA", "Piper PA-28-181", None, None, None),
     ("RCH421", "C17", "05-5140", "Boeing C-17A Globemaster III", "US Air Force", None, None),
+    ("C6519", "AS65", "6519", "Airbus MH-65D Dolphin", "US Coast Guard", None, None),
     ("DAL2217", "B712", "N938AT", "Boeing 717-200", "Delta Air Lines", ("ATL", "Atlanta"), ("HOU", "Houston")),
 ]
 
@@ -397,7 +398,7 @@ class DemoFeed(threading.Thread):
         rnd = random.Random(7)
         for i, (cs, t, reg, typ, airline, o, d) in enumerate(DEMO_FLEET):
             hx = f"a{rnd.randrange(16**5):05x}"
-            small = t in ("C172", "PA28")
+            small = t in ("C172", "PA28", "AS65")
             r, b = rnd.uniform(2, config.RANGE_MI * 0.9), rnd.uniform(0, 360)
             lat = CENTER["lat"] + r * math.cos(math.radians(b)) / 69.0
             lon = CENTER["lon"] + r * math.sin(math.radians(b)) / (69.0 * math.cos(math.radians(CENTER["lat"])))

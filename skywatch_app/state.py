@@ -24,7 +24,7 @@ from .config import (
 # ------------------------------------------------------------------ current view center + range
 CENTER = {"lat": HOME_LAT, "lon": HOME_LON, "name": HOME_NAME}
 WX = {"radar": False, "sat": False, "loop": False}
-WXMAP = {"radar": True, "sat": False, "loop": True, "wind": True, "temps": False, "warn": True}   # WX MAP tab layers
+WXMAP = {"radar": True, "sat": False, "loop": True, "wind": True, "temps": False, "fronts": True, "warn": True}   # WX MAP tab layers
 UI = {"sweep": True, "rings": True, "radar_ships": True, "basemap": "dark", "sleep_min": 0, "quiet_auto": False, "iss": True, "wx_wake": False, "ghost_ships": SHIP_MAP_SHOW_STALE,
       "sched": False, "sched_start": 22, "sched_end": 7}     # display options (Settings > DISPLAY)
 FILT = {"airliner": True, "regional": True, "light": True, "heli": True, "other": True,

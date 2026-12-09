@@ -81,7 +81,7 @@
   const S = {
     cfg: null,
     tab: store.get("tab", "wxmap"),
-    wx: Object.assign({ radar: true, loop: true, sat: false, wind: true, temps: false, warn: true }, store.get("wxLayers", {})),
+    wx: Object.assign({ radar: true, loop: true, sat: false, wind: true, temps: false, fronts: true, warn: true }, store.get("wxLayers", {})),
     rd: Object.assign({ wxradar: false, labels: true, trails: true }, store.get("radarLayers", {})),
     basemap: store.get("basemap", "dark"),
     views: store.get("views", {}),                 // tab -> {lat, lon, z}
@@ -94,9 +94,12 @@
     milSeen: {},
   };
   const PLANE_PATH = "M12 1.5l1.6 7.3 7.9 4.2v1.7l-7.9-2.2-.3 5.6 2.4 1.9v1.4L12 20.3l-3.7 1.1V20l2.4-1.9-.3-5.6-7.9 2.2V13l7.9-4.2z";
-  // top-down helicopter (same shape as the Pi screen): cabin, tail boom, stabilizer, crossed main rotor
-  const HELI_PATHS = "M12 3L15 4L16.4 7L16.4 11L15 14L13.2 15.2L10.8 15.2L9 14L7.6 11L7.6 7L9 4Z|M10.8 14.5L13.2 14.5L12.9 22.5L11.1 22.5Z|M8.4 20L15.6 20L15.6 22L8.4 22Z|M3.15 1.85L19.15 17.85L20.85 16.15L4.85 0.15Z|M19.15 0.15L3.15 16.15L4.85 17.85L20.85 1.85Z".split("|");
-  const iconPaths = (p, attrs) => (p.heli ? HELI_PATHS : [PLANE_PATH]).map((d) => `<path d="${d}" ${attrs}/>`).join("");
+  // side-view helicopter, nose right (same shape as the Pi screen); mirrored when heading west-ish
+  const HELI_PATHS = "M0.6 8.4L2.3 8.4L2.8 12.6L0.6 13.4Z|M9.7 10.4L1.6 11.5L1.6 13.3L9.7 14.7Z|M3.9 9.2L3.62 10.25L2.85 11.02L1.8 11.3L0.75 11.02L-0.02 10.25L-0.3 9.2L-0.02 8.15L0.75 7.38L1.8 7.1L2.85 7.38L3.62 8.15Z|M10.6 15.2L11.7 15.2L10.8 18L9.7 18Z|M15.5 15.2L16.6 15.2L17.3 18L16.2 18Z|M7.8 17.7L17.8 17.7L18.8 16.7L19.4 17.2L18.2 18.9L7.8 18.9Z|M12.3 6.4L13.7 6.4L13.7 9.5L12.3 9.5Z|M2 5.1L23.4 5.1L23.4 6.6L2 6.6Z|M19.2 12.4L18.93 13.61L18.13 14.69L16.89 15.56L15.33 16.11L13.6 16.3L11.87 16.11L10.31 15.56L9.07 14.69L8.27 13.61L8 12.4L8.27 11.19L9.07 10.11L10.31 9.24L11.87 8.69L13.6 8.5L15.33 8.69L16.89 9.24L18.13 10.11L18.93 11.19Z".split("|");
+  const HELI_WINDOW = "M14.6 9.4L15.48 9.49L16.29 9.76L16.97 10.19L17.47 10.74L17.75 11.37L17.79 12.03L17.58 12.68L17.14 13.26L16.51 13.72L15.73 14.04L14.6 13.4Z";
+  const iconPaths = (p, attrs) => (p.heli ? HELI_PATHS : [PLANE_PATH]).map((d) => `<path d="${d}" ${attrs}/>`).join("")
+    + (p.heli ? `<path d="${HELI_WINDOW}" fill="#14202d" stroke="#000" stroke-width=".6"/>` : "");
+  const heliWest = (p) => { const t = ((p.trk || 0) % 360 + 360) % 360; return t > 180; };
   const isMapTab = (t) => t === "wxmap" || t === "radar";
 
   // ------------------------------------------------------------------ tabs
@@ -134,21 +137,25 @@
   }
 
   // ------------------------------------------------------------------ map
-  let map, baseGroup, homeMarker, planeLayer, trailLayer, windLayer;
+  let map, baseGroup, homeMarker, planeLayer, trailLayer, windLayer, frontsLayer, frontsRenderer;
   let radarLive = null, radarFrames = [], satLive = null, satFrames = [], warnLayer = null;
   let radarBackup = false, radarErrs = 0, radarOks = 0, backupSince = 0;
 
   function initMap() {
     map = L.map("map", { zoomControl: false, worldCopyJump: true, preferCanvas: false, maxZoom: 13, minZoom: 3 });
-    for (const [name, z] of [["base", 200], ["wx", 350], ["labels", 380], ["warn", 390], ["windp", 450], ["trails", 460]]) {
+    for (const [name, z] of [["base", 200], ["wx", 350], ["labels", 380], ["warn", 390], ["fronts", 400], ["windp", 450], ["trails", 460]]) {
       map.createPane(name).style.zIndex = z;
     }
     map.getPane("labels").style.pointerEvents = "none";
     map.getPane("windp").style.pointerEvents = "none";
+    map.getPane("fronts").style.pointerEvents = "none";
     map.attributionControl.setPrefix(false);
     planeLayer = L.layerGroup().addTo(map);
     trailLayer = L.layerGroup().addTo(map);
     windLayer = L.layerGroup().addTo(map);
+    frontsRenderer = L.svg({ pane: "fronts", padding: 0.3 });
+    frontsLayer = L.layerGroup().addTo(map);
+    map.on("moveend", () => { if (wantFronts()) drawFronts(); });
     const h = S.cfg.home;
     homeMarker = L.marker([h.lat, h.lon], { icon: L.divIcon({ className: "", html: '<div class="home-mk"></div>', iconSize: [14, 14], iconAnchor: [7, 7] }), interactive: false, keyboard: false }).addTo(map);
     map.on("moveend", onMoveEnd);
@@ -246,6 +253,7 @@
   function wantLoop() { return S.tab === "wxmap" && S.wx.loop && (S.wx.radar || S.wx.sat); }
   function wantSat() { return S.tab === "wxmap" && S.wx.sat; }
   function wantWarn() { return S.tab === "wxmap" && S.wx.warn; }
+  function wantFronts() { return S.tab === "wxmap" && S.wx.fronts; }
 
   // Tile URLs carry a time bucket so a page left open picks up new radar (5 min) / satellite (10 min) frames.
   const bucket = (min) => Math.floor(Date.now() / (min * 60000));
@@ -330,6 +338,8 @@
         warnLayer = L.tileLayer.wms(w.url, { layers: w.layers, format: "image/png", transparent: true, version: "1.1.1", pane: "warn", opacity: 0.8 }).addTo(map);
       }
     } else if (warnLayer) { map.removeLayer(warnLayer); warnLayer = null; }
+    // fronts / troughs / H-L (WPC surface analysis)
+    if (wantFronts()) { loadFronts(); drawFronts(); } else frontsLayer.clearLayers();
     // wind / temps
     if (S.tab === "wxmap" && (S.wx.wind || S.wx.temps)) scheduleWind(0); else windLayer.clearLayers();
     // planes only on the radar tab
@@ -395,7 +405,7 @@
   function renderChips() {
     let chips;
     if (S.tab === "wxmap") {
-      chips = [["radar", "Radar"], ["loop", "Loop"], ["sat", "Sat"], ["wind", "Wind"], ["temps", "Temps"], ["warn", "Warnings"]]
+      chips = [["radar", "Radar"], ["loop", "Loop"], ["sat", "Sat"], ["wind", "Wind"], ["temps", "Temps"], ["fronts", "Fronts"], ["warn", "Warnings"]]
         .map(([k, t]) => `<button class="chip${S.wx[k] ? " on" : ""}${k === "warn" ? " warn" : ""}" data-set="wx" data-k="${k}">${t}</button>`);
     } else if (S.tab === "radar") {
       chips = [["wxradar", "Weather"], ["labels", "Labels"], ["trails", "Trails"]]
@@ -414,6 +424,88 @@
     applyLayers();
     if (S.tab === "radar") renderPlanes();
   });
+
+  // ---------- fronts (WPC coded surface analysis via /api/fronts, refreshed every 15 min)
+  // Same drawing as the Pi: pips go on the left of the point order (the way the front is moving); on stationary
+  // fronts blue triangles on the left, red half-circles on the right, with the line alternating colors.
+  const FRONT_COL = { COLD: "#2f6fff", WARM: "#ec2d2d", OCFNT: "#b046d7", TROF: "#e1962f" };
+  const FRONT_GAP = 46, FRONT_SZ = 8;
+  let frontsData = null, frontsAt = 0, frontsBusy = false;
+  async function loadFronts() {
+    if (frontsBusy || Date.now() - frontsAt < 15 * 60000) return;
+    frontsBusy = true;
+    try {
+      const d = await getJSON("api/fronts");
+      frontsData = d; frontsAt = Date.now();
+      if (wantFronts()) drawFronts();
+    } catch (e) { frontsAt = Date.now() - 13 * 60000; }      // try again in ~2 min
+    finally { frontsBusy = false; }
+  }
+  function frontGeom(px) {
+    const cum = [0];
+    for (let i = 1; i < px.length; i++) cum.push(cum[i - 1] + Math.hypot(px[i].x - px[i - 1].x, px[i].y - px[i - 1].y));
+    const at = (d) => {
+      let i = 1;
+      while (i < cum.length - 1 && cum[i] < d) i++;
+      const a = px[i - 1], b = px[i], seg = (cum[i] - cum[i - 1]) || 1, t = (d - cum[i - 1]) / seg;
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, ux: (b.x - a.x) / seg, uy: (b.y - a.y) / seg };
+    };
+    const piece = (d0, d1) => {
+      const a = at(d0), b = at(d1), out = [L.point(a.x, a.y)];
+      for (let i = 0; i < px.length; i++) if (cum[i] > d0 && cum[i] < d1) out.push(px[i]);
+      out.push(L.point(b.x, b.y));
+      return out;
+    };
+    return { len: cum[cum.length - 1], at, piece };
+  }
+  function drawFronts() {
+    frontsLayer.clearLayers();
+    const d = frontsData;
+    if (!d || !map._loaded) return;
+    const b = map.getBounds().pad(0.3);
+    const tl = map.latLngToLayerPoint(b.getNorthWest()), br = map.latLngToLayerPoint(b.getSouthEast());
+    const inView = (p) => p.x >= tl.x && p.x <= br.x && p.y >= tl.y && p.y <= br.y;
+    const ll = (p) => map.layerPointToLatLng(p);
+    const opt = (color, weight, extra) => Object.assign({ renderer: frontsRenderer, color, weight, interactive: false, lineCap: "butt", lineJoin: "round" }, extra || {});
+    const poly = (pts, color) => frontsLayer.addLayer(L.polygon(pts.map(ll), opt("#000", 1, { fillColor: color, fillOpacity: 1 })));
+    for (const f of d.fronts) {
+      const lls = f.pts.map(([la, lo]) => L.latLng(la, lo));
+      if (!b.intersects(L.latLngBounds(lls))) continue;
+      const px = lls.map((x) => map.latLngToLayerPoint(x));
+      const g = frontGeom(px);
+      if (g.len < 4) continue;
+      if (f.kind === "TROF") {
+        frontsLayer.addLayer(L.polyline(lls, opt(FRONT_COL.TROF, 3, { dashArray: "9 7" })));
+        continue;
+      }
+      frontsLayer.addLayer(L.polyline(lls, opt("#000", 6, { attribution: "Fronts: NOAA WPC" + (d.valid ? " " + d.valid.slice(4, 6) + "Z" : "") })));
+      const n = Math.max(1, Math.floor(g.len / FRONT_GAP)), step = g.len / n;
+      if (f.kind === "STNRY") {
+        for (let k = 0; k < n; k++) frontsLayer.addLayer(L.polyline(g.piece(k * step, (k + 1) * step).map(ll), opt(k % 2 ? FRONT_COL.WARM : FRONT_COL.COLD, 3)));
+      } else frontsLayer.addLayer(L.polyline(lls, opt(FRONT_COL[f.kind], 3)));
+      if (g.len < FRONT_GAP * 0.6) continue;
+      const s = FRONT_SZ;
+      for (let k = 0; k < n; k++) {
+        const c = g.at((k + 0.5) * step);
+        if (!inView(c)) continue;
+        const tri = f.kind === "COLD" || ((f.kind === "OCFNT" || f.kind === "STNRY") && k % 2 === 0);
+        let nx = c.uy, ny = -c.ux;                               // left of travel (layer y points down)
+        if (f.kind === "STNRY" && !tri) { nx = -nx; ny = -ny; }
+        const color = f.kind === "STNRY" ? (tri ? FRONT_COL.COLD : FRONT_COL.WARM) : FRONT_COL[f.kind];
+        const pts = tri
+          ? [[c.x - c.ux * s, c.y - c.uy * s], [c.x + c.ux * s, c.y + c.uy * s], [c.x + nx * s * 1.6, c.y + ny * s * 1.6]]
+          : Array.from({ length: 11 }, (_, i) => { const t = i * Math.PI / 10; return [c.x + c.ux * s * Math.cos(t) + nx * s * Math.sin(t), c.y + c.uy * s * Math.cos(t) + ny * s * Math.sin(t)]; });
+        poly(pts.map(([x, y]) => L.point(x, y)), color);
+      }
+    }
+    for (const [list, txt, cls] of [[d.highs, "H", "hi"], [d.lows, "L", "lo"]]) {
+      for (const [mb, la, lo] of list) {
+        if (!b.contains([la, lo])) continue;
+        frontsLayer.addLayer(L.marker([la, lo], { pane: "fronts", interactive: false, keyboard: false,
+          icon: L.divIcon({ className: "hl " + cls, html: `<b>${txt}</b><small>${mb}</small>`, iconSize: [44, 48], iconAnchor: [22, 18] }) }));
+      }
+    }
+  }
 
   // ---------- wind / temperature grid (Open-Meteo, straight from the browser; cached 30 min per view)
   let windTimer = null;
@@ -506,13 +598,13 @@
       const html = `<svg width="14" height="14" viewBox="-7 -7 14 14" style="transform:rotate(${p.trk || 0}deg)"><path d="M0-6L4.5 5L0 2.5L-4.5 5Z" fill="${col}" stroke="#000" stroke-width="1"/></svg>`;
       return { key: "w" + col + Math.round(p.trk || 0), icon: L.divIcon({ className: "pl", html, iconSize: [14, 14], iconAnchor: [7, 7] }) };
     }
-    const k = p.alt > 12000 ? 1.15 : 1;
+    const k = (p.alt > 12000 ? 1.15 : 1) * (p.heli ? 1.25 : 1);
     const sz = Math.round(26 * k), hit = 40, off = (hit - sz) / 2;      // 40 px tap area around the icon
     const ring = p.fol ? `<circle cx="12" cy="12" r="11" fill="none" stroke="#ffd24a" stroke-width="1.6"/>` : "";
     const showLb = S.rd.labels && !isWide && map.getZoom() >= 8;
     const lb = showLb ? `<div class="lb" style="left:${off + sz + 1}px;color:${col}"><b>${esc(p.cs || p.reg || p.hex.toUpperCase())}</b>${esc(fmtAltShort(p))}</div>` : "";
-    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="left:${off}px;top:${off}px;transform:rotate(${p.trk || 0}deg)">${ring}${iconPaths(p, `fill="${col}" stroke="#000" stroke-width=".9" stroke-linejoin="round"`)}</svg>${lb}`;
-    return { key: [col, Math.round(p.trk || 0), sz, p.fol, sel, lb, p.heli ? 1 : 0].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2] }) };
+    const html = `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" style="left:${off}px;top:${off}px;transform:${p.heli ? (heliWest(p) ? "scaleX(-1)" : "none") : `rotate(${p.trk || 0}deg)`}">${ring}${iconPaths(p, `fill="${col}" stroke="#000" stroke-width="${p.heli ? ".6" : ".9"}" stroke-linejoin="round"`)}</svg>${lb}`;
+    return { key: [col, p.heli ? (heliWest(p) ? "hw" : "he") : Math.round(p.trk || 0), sz, p.fol, sel, lb].join("|"), icon: L.divIcon({ className: "pl" + (sel ? " sel" : ""), html, iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2] }) };
   }
   function renderPlanes() {
     if (!map || S.tab !== "radar") return;

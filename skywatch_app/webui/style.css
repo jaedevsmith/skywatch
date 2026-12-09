@@ -314,3 +314,10 @@ h2, h3, h4 { font-weight: 700; margin: 0; }
 
 /* ---------- narrow phones: give the place name room */
 @media (max-width: 380px) { .brand { display: none; } }
+
+/* WX MAP fronts: H / L pressure centers */
+.hl { text-align: center; line-height: 1; pointer-events: none; }
+.hl b { display: block; font: 800 28px/1 system-ui, sans-serif; text-shadow: 0 0 3px #000, 0 0 3px #000, 0 1px 2px #000; }
+.hl small { display: block; font: 600 11px/1.2 system-ui, sans-serif; color: #eee; text-shadow: 0 0 2px #000, 0 0 2px #000; }
+.hl.hi b { color: #3c82ff; }
+.hl.lo b { color: #f03232; }

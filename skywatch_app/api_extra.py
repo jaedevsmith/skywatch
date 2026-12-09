@@ -353,10 +353,20 @@ class Extra:
         return 200, out
 
 
+    # ------------------------------------------------------------------ FRONTS (WX MAP)
+    def fronts(self, q):
+        d = self.app.fronts.get()
+        if not d:
+            return 503, {"error": self.app.fronts.error or "loading"}
+        return 200, {"valid": d["valid"],
+                     "fronts": [{"kind": f["kind"], "pts": [[la, lo] for la, lo in f["pts"]]} for f in d["fronts"]],
+                     "highs": [list(h) for h in d["highs"]], "lows": [list(lw) for lw in d["lows"]]}
+
+
 def register(api):
     x = Extra(api)
     api.extra = x
     api.get_routes.update({"/api/ships": x.ships, "/api/follow": x.follow, "/api/logbook": x.logbook,
-                           "/api/sky": x.sky})
+                           "/api/sky": x.sky, "/api/fronts": x.fronts})
     api.post_routes.update({"/api/follow/add": x.follow_add, "/api/follow/remove": x.follow_remove,
                             "/api/follow/auto": x.follow_auto})

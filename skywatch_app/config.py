@@ -167,6 +167,11 @@ WIND_REFRESH_S = 1800         # Open-Meteo's free tier counts every point: 60 po
 WARN_REFRESH_S = 300
 WARN_WMS = ("https://mesonet.agron.iastate.edu/cgi-bin/wms/us/wwa.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap"
             "&LAYERS=warnings_p&STYLES=&SRS=EPSG:3857&BBOX={bbox}&WIDTH={w}&HEIGHT={h}&FORMAT=image/png&TRANSPARENT=true")
+# Fronts, troughs and H/L on the WX MAP: NOAA WPC's coded surface analysis (new every 3 h), with Iowa State's
+# copy of the same bulletin as the backup
+FRONTS_URLS = ("https://tgftp.nws.noaa.gov/data/raw/as/asus02.kwbc.cod.sus.txt",
+               "https://mesonet.agron.iastate.edu/cgi-bin/afos/retrieve.py?pil=CODSUS&fmt=text&limit=1")
+FRONTS_REFRESH_S = 900
 SAT_LOOP_FRAMES, SAT_LOOP_STEP_MIN = 10, 10   # GOES frames in the loop, minutes apart (GIBS has one every 10)
 WX_CREDIT = {"radar": "Radar: NOAA NEXRAD via Iowa Env. Mesonet", "sat": "Satellite: NASA GOES-East"}
 # Backup radar when Iowa State's server is down: NOAA's own MRMS reflectivity mosaic (live frame only, no loop)

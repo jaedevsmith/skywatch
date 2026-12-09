@@ -27,6 +27,7 @@ from .astro import SkyCatalog
 from .satellites import Satellites
 from .weather import WxService
 from .logbook import Logbook
+from .fronts import Fronts
 from .overlays import Weather, WxMapData
 from .ships import ShipFeed
 from .display import FB_PATH, FrameBuffer, TouchReader
@@ -98,6 +99,7 @@ class App(Common, Frame, MapControls, RadarTab, ListTab, DetailTab, FollowTab, L
         self.shipfeed.start()
         self.weather = Weather(session)
         self.wxdata = WxMapData(session)
+        self.fronts = Fronts(session)
         self.weather.start()
         self.follow = FollowWatcher(session)
         self.follow.start()
